@@ -4,7 +4,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { knowledgeApi, wikiProgressPercent, wikiStageLabel, type GraphData, type WikiDetail, type WikiPage, type SourceProviderMeta, type WikiCrawlOptions, type WikiSourceListResult } from '@/lib/api/knowledge-api';
+import { knowledgeApi, wikiProgressPercent, wikiStageLabel, isDeferredWiki, formatDeferredUntil, type GraphData, type WikiDetail, type WikiPage, type SourceProviderMeta, type WikiCrawlOptions, type WikiSourceListResult } from '@/lib/api/knowledge-api';
 import { useTeams, useAgents } from '@/services';
 import { readAuth } from '@/components/LoginGate';
 import { tea, confirmThenRun } from '@/lib/tea-bridge';
@@ -641,6 +641,9 @@ export function useWikiSources() {
         (s) =>
           s.wiki_id &&
           (s.status === 'pending' || s.status === 'processing' || pendingTakeover.has(s.wiki_id)) &&
+          // 排队等闲时（deferred）是稳定态：后台不会执行，轮询必然空转到超时，
+          // 直接排除；放行后 KS 会把 internal_status 改成 scanning/queued，重新进入轮询。
+          !isDeferredWiki(s) &&
           !pollPause[s.wiki_id],
       ),
     [sources, pendingTakeover, pollPause],
@@ -654,6 +657,32 @@ export function useWikiSources() {
         .join('|'),
     [pollTargets],
   );
+
+  /**
+   * deferred 是稳定态，不做周期轮询；但到达预计闲时起点后要主动刷新一次，
+   * 否则界面会一直停在「已排队」，看不到后台开始执行。
+   */
+  const deferredRefetchAt = useMemo(() => {
+    const now = Date.now();
+    const times = sources
+      .filter(isDeferredWiki)
+      .map((s) => {
+        const t = s.deferred_until ? Date.parse(s.deferred_until) : NaN;
+        // 时间缺失/已过期 → 15s 后再看一眼，避免调度器延迟放行后界面永久停在排队态。
+        return Number.isFinite(t) ? Math.max(t, now + 15_000) : now + 30_000;
+      });
+    return times.length > 0 ? Math.min(...times) : null;
+  }, [sources]);
+
+  useEffect(() => {
+    if (deferredRefetchAt === null) return;
+    // +3s 缓冲，避免与 KS 调度器放行动作竞态；最长 1 小时后再看一眼。
+    const delay = Math.min(Math.max(deferredRefetchAt - Date.now() + 3_000, 5_000), 60 * 60 * 1000);
+    const timer = window.setTimeout(() => {
+      void fetchSources();
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [deferredRefetchAt, fetchSources]);
 
   useEffect(() => {
     if (pollTargets.length === 0) return;
@@ -810,6 +839,9 @@ export function useWikiSources() {
     // 陈旧终态不展示上一个任务的 internal_status / page_count（那属于旧任务）
     const internalStatus = staleTerminal ? null : (wiki?.internal_status ?? null);
     const pageCount = staleTerminal ? null : (wiki?.page_count ?? null);
+    /** 排队等闲时：KS 侧 status=pending + internal_status=deferred。 */
+    const deferred = status === 'pending' && internalStatus === 'deferred';
+    const deferredUntil = deferred ? (wiki?.deferred_until ?? null) : null;
     /**
      * 自动检查已暂停的原因。
      *
@@ -849,7 +881,12 @@ export function useWikiSources() {
     // 加工中的文案必须带"第 N 次检查"与页数提示 —— 这是用户判断"进度真的在动"
     // 的唯一依据，任何重构都不得省略 attempt / pageHint 模板参数（历史回归教训）。
     let detail: string;
-    if (pauseReason === 'timeout') {
+    if (deferred) {
+      const at = formatDeferredUntil(deferredUntil);
+      detail = at
+        ? t('wiki.ingest.deferred', { time: at })
+        : t('wiki.ingest.deferredSoon');
+    } else if (pauseReason === 'timeout') {
       detail = t('wiki.ingest.pollPaused.timeout', {
         minutes: ingestPollWindowMinutes(),
       });
@@ -872,6 +909,9 @@ export function useWikiSources() {
       /** true = 自动检查已暂停（卡片需展示暂停说明与「重新检查」）。 */
       paused: !!pauseReason,
       pauseReason,
+      /** true = 已排队，等待闲时窗口执行（不轮询，允许「立即执行」）。 */
+      deferred,
+      deferredUntil,
       wikiId: selectedWikiId,
       wiki: name,
       currentFile: '',
@@ -964,12 +1004,14 @@ export function useWikiSources() {
     }
   };
 
-  /** 所有正在 ingest（pending / processing）的 wiki_id 集合，用于列表中逐卡片判断按钮状态。 */
+  /** 所有正在 ingest（pending / processing，不含排队等闲时）的 wiki_id 集合。 */
   const runningWikiIds = useMemo(
     () =>
       new Set(
         sources
-          .filter((s) => s.status === 'pending' || s.status === 'processing')
+          .filter(
+            (s) => (s.status === 'pending' || s.status === 'processing') && !isDeferredWiki(s),
+          )
           .map((s) => s.wiki_id),
       ),
     [sources],
@@ -992,7 +1034,10 @@ export function useWikiSources() {
   const isCurrentWikiIngesting = (wikiId: string): boolean => {
     if (!wikiId) return false;
     const self = sources.find(
-      (s) => s.wiki_id === wikiId && (s.status === 'pending' || s.status === 'processing'),
+      (s) =>
+        s.wiki_id === wikiId &&
+        (s.status === 'pending' || s.status === 'processing') &&
+        !isDeferredWiki(s),
     );
     return !!self;
   };
@@ -1016,6 +1061,8 @@ export function useWikiSources() {
     source_url?: string;
     provider_id?: string;
     page_ids?: string[];
+    /** 执行时机：缺省 offpeak（排队等闲时）；'now' = 立即执行。 */
+    schedule?: 'now' | 'offpeak';
   }): Promise<void> => {
     const { wikiId, mode } = params;
     if (!wikiId) return;
@@ -1041,6 +1088,7 @@ export function useWikiSources() {
         ...(params.source_url ? { source_url: params.source_url } : {}),
         ...(params.provider_id ? { provider_id: params.provider_id } : {}),
         ...(params.page_ids ? { page_ids: params.page_ids } : {}),
+        ...(params.schedule ? { schedule: params.schedule } : {}),
       });
 
       // 复合请求已回执：无论成功与否都可能改动 raw。
@@ -1130,6 +1178,12 @@ export function useWikiSources() {
     // （mode: 'reingest'），由 KS 的 onBusy:'replace' 原子完成"取消旧任务 +
     // 排队新任务"。
     await submitAddAndIngest({ wikiId, mode: 'reingest' });
+  };
+
+  /** 「立即执行」：跳过闲时闸门（schedule:'now'），当前时刻直接开始抽取。 */
+  const handleIngestNow = async (wikiId: string) => {
+    if (!wikiId) return;
+    await submitAddAndIngest({ wikiId, mode: 'reingest', schedule: 'now' });
   };
 
   const handleDelete = async (wikiId: string, name: string) => {
@@ -1601,6 +1655,7 @@ export function useWikiSources() {
     ensureCredential,
     openCreate,
     handleIngest,
+    handleIngestNow,
     isCurrentWikiIngesting,
     submitAddAndIngest,
     /** 手动「重新检查」：清预算并立即拉一次真值（不触发 ingest）。 */

@@ -192,6 +192,10 @@ export function registerKnowledgeWikiRoutes(api: Hono, deps: PanelDeps): void {
     const gate = await requireWikiWritable(deps, c, ctx, wikiId);
     if ('error' in gate) return gate.error;
     const kc = deps.knowledgeClientFactory(ctx.instanceId);
+    // 执行时机透传 KS：默认（不传）由 KS 按 KNOWLEDGE_INGEST_DEFER_DEFAULT 决定，
+    // 当前默认排队到闲时；前端「立即执行」显式传 schedule:'now'。
+    const schedule =
+      body.schedule === 'now' ? 'now' : body.schedule === 'offpeak' ? 'offpeak' : undefined;
     // 空 wiki 禁止 ingest：先查 raw/ls，无源文件则拒绝
     try {
       const listing = await kc.wikiRawLs(wikiId);
@@ -201,7 +205,7 @@ export function registerKnowledgeWikiRoutes(api: Hono, deps: PanelDeps): void {
     } catch {
       // raw/ls 查询失败不阻塞 ingest（KS 侧也有防御）
     }
-    return runKs(c, () => kc.wikiIngest(wikiId));
+    return runKs(c, () => kc.wikiIngest(wikiId, { schedule }));
   });
 
   // W3 get — id-only（需 read 权限）；聚合 Panel 内存 ingest progress（不新增接口）
@@ -400,6 +404,9 @@ export function registerKnowledgeWikiRoutes(api: Hono, deps: PanelDeps): void {
     const body = await readJson(c);
     const wikiId = str(body, 'wiki_id');
     const mode = str(body, 'mode');
+    // 执行时机透传 KS（默认 offpeak 排队；「立即执行」传 'now'）。
+    const schedule =
+      body.schedule === 'now' ? 'now' : body.schedule === 'offpeak' ? 'offpeak' : undefined;
     if (!wikiId) return respondControlError(c, 400, 'MISSING_WIKI_ID');
     if (!mode || !['files', 'markdown', 'external', 'reingest'].includes(mode)) {
       return respondControlError(c, 400, 'INVALID_MODE');
@@ -468,7 +475,7 @@ export function registerKnowledgeWikiRoutes(api: Hono, deps: PanelDeps): void {
 
       // ② 触发 ingest：onBusy='replace' 让 KS 原子完成"取消旧任务 + 排队新任务"
       const i0 = Date.now();
-      const task = await kc.wikiIngest(wikiId, { onBusy: 'replace' });
+      const task = await kc.wikiIngest(wikiId, { onBusy: 'replace', schedule });
       const ingestMs = Date.now() - i0;
 
       deps.logger.info('[wiki.import_and_ingest] ok', {
@@ -490,6 +497,8 @@ export function registerKnowledgeWikiRoutes(api: Hono, deps: PanelDeps): void {
           ingest_task_id: task.wiki_id,
           status: task.status,
           queued: task.queued === true,
+          deferred: task.deferred === true,
+          deferred_until: task.deferred_until ?? null,
         }),
       );
     } catch (err) {

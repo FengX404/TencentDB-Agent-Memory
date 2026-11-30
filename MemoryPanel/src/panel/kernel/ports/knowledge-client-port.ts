@@ -25,6 +25,8 @@ export interface WikiDetail {
   summary: string | null;
   status: 'draft' | 'pending' | 'processing' | 'ready' | 'failed';
   internal_status?: string | null;
+  /** 排队等闲时执行的预计时间（ISO）；仅 internal_status='deferred' 时有值。 */
+  deferred_until?: string | null;
   sync_error: string | null;
   version: string;
   owner_user_id: string | null;
@@ -63,7 +65,14 @@ export interface WikiIngestResult {
   status: string;
   /** true = 已有在途任务，按 onBusy:'replace' 取消旧任务后排队了新任务。 */
   queued?: boolean;
+  /** true = 高峰期入队，等待闲时窗口执行（status 仍为 pending）。 */
+  deferred?: boolean;
+  /** deferred 时的预计执行时间（ISO）。 */
+  deferred_until?: string | null;
 }
+
+/** ingest 的执行时机：offpeak = 排队等闲时（默认）；now = 立即执行。 */
+export type WikiIngestSchedule = 'now' | 'offpeak';
 
 /** raw 素材文件项（来自 `raw/sources/` 文件系统 stat）。 */
 export interface RawFileEntry {
@@ -300,7 +309,7 @@ export interface KnowledgeClientPort {
    * opts.onBusy='replace' → KS 侧取消旧任务并排队新任务（返回 queued）；
    * 默认 'reject' → 遇到在途任务返回 409 busy。
    */
-  wikiIngest(wikiId: string, opts?: { onBusy?: 'reject' | 'replace' }): Promise<WikiIngestResult>;
+  wikiIngest(wikiId: string, opts?: { onBusy?: 'reject' | 'replace'; schedule?: WikiIngestSchedule }): Promise<WikiIngestResult>;
   wikiDelete(wikiIds: string[]): Promise<BatchDeleteResult>;
   wikiList(teamId: string, opts?: { status?: string; limit?: number; offset?: number }): Promise<WikiListResult>;
   wikiUpdateMeta(wikiId: string, patch: { name?: string; summary?: string | null }): Promise<WikiDetail>;

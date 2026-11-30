@@ -310,6 +310,7 @@ export const enUS = {
   'wiki.scope.scope': 'Configurable Scope',
   'wiki.status.draft': 'Draft',
   'wiki.status.pending': 'Queued',
+  'wiki.status.deferred': 'Scheduled',
   'wiki.status.processing': 'Processing',
   'wiki.status.ready': 'Ready',
   'wiki.status.failed': 'Failed',
@@ -1312,6 +1313,10 @@ export const enUS = {
   'wiki.ingest.checked': 'Checked {{done}}/{{total}}',
   'wiki.ingest.complete': 'Ingestion complete',
   'wiki.ingest.done': 'Done! {{count}} pages so far',
+  'wiki.ingest.deferred': 'Queued for the off-peak window, expected around {{time}}',
+  'wiki.ingest.deferredSoon': 'Queued; starts automatically in the off-peak window',
+  'wiki.detail.runNow': 'Run now',
+  'wiki.action.runNow': 'Run now',
   'wiki.ingest.error': 'Error: {{error}}',
   'wiki.ingest.finished': 'Done',
   'wiki.ingest.warning':

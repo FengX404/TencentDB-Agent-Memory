@@ -251,8 +251,8 @@ export class HttpKnowledgeClient implements KnowledgeClientPort {
     return this.post('/v3/wiki/get', { wiki_id: wikiId });
   }
 
-  async wikiIngest(wikiId: string, opts?: { onBusy?: 'reject' | 'replace' }): Promise<WikiIngestResult> {
-    return this.post('/v3/wiki/ingest', { wiki_id: wikiId, on_busy: opts?.onBusy });
+  async wikiIngest(wikiId: string, opts?: { onBusy?: 'reject' | 'replace'; schedule?: 'now' | 'offpeak' }): Promise<WikiIngestResult> {
+    return this.post('/v3/wiki/ingest', { wiki_id: wikiId, on_busy: opts?.onBusy, schedule: opts?.schedule });
   }
 
   async wikiDelete(wikiIds: string[]): Promise<BatchDeleteResult> {

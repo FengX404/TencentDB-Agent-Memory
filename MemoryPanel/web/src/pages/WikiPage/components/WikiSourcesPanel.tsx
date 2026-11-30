@@ -6,7 +6,7 @@
 import { useTranslation } from 'react-i18next';
 import { Button, Card, Form, Input, Justify, MetricsBoard, Modal, SearchBox, Segment, Select, StatusTip, Table, Text } from 'tea-component';
 import { BooksIcon, ChevronRightIcon, UsergroupIcon, ViewListIcon, ViewModuleIcon } from 'tea-icons-react';
-import { knowledgeApi, type SourceProviderFormField } from '@/lib/api/knowledge-api';
+import { knowledgeApi, isDeferredWiki, type SourceProviderFormField } from '@/lib/api/knowledge-api';
 import { tea } from '@/lib/tea-bridge';
 import AllocateAssetDialog from '@/components/asset/AllocateAssetDialog';
 import { AssetPageHeader } from '@/components/asset/AssetPageHeader';
@@ -67,6 +67,7 @@ export default function WikiSourcesPanel() {
     fetchSources,
     fetchFixedBindings,
     handleIngest,
+    handleIngestNow,
     handleDelete,
     openDetail,
     handleUnbindWiki,
@@ -227,7 +228,9 @@ export default function WikiSourcesPanel() {
                     source={source}
                     scopeTab={scopeTab}
                     isCurrentIngesting={runningWikiIds.has(source.wiki_id)}
+                    isDeferred={isDeferredWiki(source)}
                     onIngest={handleIngest}
+                    onIngestNow={handleIngestNow}
                     onAllocate={setAllocateTarget}
                     onUnbind={handleUnbindWiki}
                     onDelete={handleDelete}
@@ -310,7 +313,9 @@ export default function WikiSourcesPanel() {
                       source={source}
                       scopeTab={scopeTab}
                       isCurrentIngesting={runningWikiIds.has(source.wiki_id)}
+                      isDeferred={isDeferredWiki(source)}
                       onIngest={handleIngest}
+                      onIngestNow={handleIngestNow}
                       onAllocate={setAllocateTarget}
                       onUnbind={handleUnbindWiki}
                       onDelete={handleDelete}

@@ -18,6 +18,7 @@ import {
   LayersIcon as ArchitectureIcon,
   LoadingIcon,
   SearchIcon,
+  TimeIcon,
 } from 'tea-icons-react';
 import { type SourceProviderMeta, type SourceProviderFormField } from '@/lib/api/knowledge-api';
 import { tea } from '@/lib/tea-bridge';
@@ -44,6 +45,7 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
     fetchSources,
     displayIngestState,
     resumeIngestPolling,
+    handleIngestNow,
     ingestCardCleared,
     setIngestCardCleared,
     activeTab,
@@ -113,7 +115,7 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
     !ingestCardCleared &&
     displayIngestState.wiki === wikiName &&
     (displayIngestState.active || displayIngestState.status === 'failed');
-  const isIngestingNow = displayIngestState.active;
+  const isIngestingNow = displayIngestState.active && !displayIngestState.deferred;
 
   // 选中 Wiki 已不存在（被删除或刷新失败）时给出可返回的空态，避免死胡同
   if (!source) {
@@ -191,6 +193,9 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
                       // 暂停：不再转圈（转圈会让用户以为还在自动检查），
                       // 改成明确的"已停止"图标，配合下方文案与「重新检查」。
                       <CloseCircleIcon size={14} />
+                    ) : displayIngestState.deferred ? (
+                      // 排队等闲时：不是"在跑"，用时钟图标而非转圈。
+                      <TimeIcon size={14} />
                     ) : displayIngestState.active ? (
                       <LoadingIcon size={14} />
                     ) : (
@@ -198,6 +203,14 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
                     )}{' '}
                     {t('wiki.detail.ingestTitle', { name: displayIngestState.wiki })}
                   </Text>
+                  {displayIngestState.deferred && (
+                    <Button
+                      type="text"
+                      onClick={() => handleIngestNow(displayIngestState.wikiId)}
+                    >
+                      {t('wiki.detail.runNow')}
+                    </Button>
+                  )}
                   {displayIngestState.paused && (
                     <Button
                       type="text"
@@ -228,7 +241,7 @@ export function WikiDetailView({ store }: { store: WikiSourcesStore }) {
                         {displayIngestState.done}/{displayIngestState.total}
                       </Text>
                     </div>
-                    {displayIngestState.active && (
+                    {displayIngestState.active && !displayIngestState.deferred && (
                       <Text theme="label">
                         {t('wiki.detail.queryCount', { count: displayIngestState.checkCount })}
                         {displayIngestState.lastCheckedAt

@@ -16,6 +16,7 @@ import {
   FolderIcon,
   LayersIcon as ArchitectureIcon,
   StarIcon,
+  TimeIcon,
 } from 'tea-icons-react';
 import { knowledgeApi, type GraphData, type GraphNode, type WikiDetail, type WikiPage } from '@/lib/api/knowledge-api';
 import { useResizable } from '@/lib/useResizable';
@@ -31,7 +32,9 @@ export function WikiActions({
   source,
   scopeTab,
   isCurrentIngesting,
+  isDeferred,
   onIngest,
+  onIngestNow,
   onAllocate,
   onUnbind,
   onDelete,
@@ -40,7 +43,10 @@ export function WikiActions({
   scopeTab: WikiScopeTab;
   /** 当前这条 wiki 自身是否处于 ingest（pending / processing）状态 */
   isCurrentIngesting: boolean;
+  /** true = 排队等闲时（非在跑），按钮切换为「立即执行」。 */
+  isDeferred?: boolean;
   onIngest: (wikiId: string) => void;
+  onIngestNow?: (wikiId: string) => void;
   onAllocate: (target: { wiki_id: string; name: string }) => void;
   onUnbind: (wikiId: string) => void;
   onDelete: (wikiId: string, name: string) => void;
@@ -48,9 +54,15 @@ export function WikiActions({
   const { t } = useTranslation();
   return (
     <div className="_asset-wiki-actions" onClick={(event) => event.stopPropagation()}>
-      <Button type="weak" disabled={isCurrentIngesting} onClick={() => onIngest(source.wiki_id)}>
-        <StarIcon size={14} /> {isCurrentIngesting ? t('wiki.action.ingestBusy') : t('wiki.action.ingest')}
-      </Button>
+      {isDeferred ? (
+        <Button type="weak" onClick={() => onIngestNow?.(source.wiki_id)}>
+          <TimeIcon size={14} /> {t('wiki.action.runNow')}
+        </Button>
+      ) : (
+        <Button type="weak" disabled={isCurrentIngesting} onClick={() => onIngest(source.wiki_id)}>
+          <StarIcon size={14} /> {isCurrentIngesting ? t('wiki.action.ingestBusy') : t('wiki.action.ingest')}
+        </Button>
+      )}
       {scopeTab === 'fixed' ? (
         <Button type="weak" onClick={() => onUnbind(source.wiki_id)}>
           {t('wiki.action.unbind')}

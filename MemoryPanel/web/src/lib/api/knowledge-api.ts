@@ -77,6 +77,10 @@ export interface ImportAndIngestResult {
   status?: string;
   /** true = 取消了旧任务并排队了新任务 */
   queued?: boolean;
+  /** true = 高峰期入队，等待闲时窗口执行 */
+  deferred?: boolean;
+  /** deferred 时的预计执行时间（ISO） */
+  deferred_until?: string | null;
   /** 失败时返回 */
   failed_at?: 'write' | 'ingest';
   error_code?: string;
@@ -96,6 +100,8 @@ export interface WikiDetail {
   summary: string | null;
   status: 'draft' | 'pending' | 'processing' | 'ready' | 'failed' | 'missing';
   internal_status?: string | null;
+  /** 排队等闲时执行的预计时间（ISO）；仅 internal_status='deferred' 时有值。 */
+  deferred_until?: string | null;
   sync_error: string | null;
   version: string;
   owner_user_id: string | null;
@@ -387,7 +393,11 @@ async function listAgentFixedKnowledge(agentId: string): Promise<KnowledgeFixedI
 
 export function wikiStageLabel(status: WikiDetail['status'], internalStatus?: string | null): string {
   if (status === 'missing') return i18n.t('wiki.status.missing');
-  if (status === 'pending') return i18n.t('wiki.status.pending');
+  if (status === 'pending') {
+    return internalStatus === 'deferred'
+      ? i18n.t('wiki.status.deferred')
+      : i18n.t('wiki.status.pending');
+  }
   if (status === 'ready') return i18n.t('wiki.status.ready');
   if (status === 'failed') return i18n.t('wiki.status.failed');
   if (status === 'draft') return i18n.t('wiki.status.draft');
@@ -397,6 +407,26 @@ export function wikiStageLabel(status: WikiDetail['status'], internalStatus?: st
     'rebuilding-index': i18n.t('knowledgeApi.stage.rebuildingIndex'),
   };
   return internalStatus ? (map[internalStatus] ?? internalStatus) : i18n.t('knowledgeApi.stage.processing');
+}
+
+/** 是否处于「排队等闲时」状态（KS: status=pending + internal_status=deferred）。 */
+export function isDeferredWiki(
+  wiki: Pick<WikiDetail, 'status' | 'internal_status'> | null | undefined,
+): boolean {
+  return !!wiki && wiki.status === 'pending' && wiki.internal_status === 'deferred';
+}
+
+/** 把 deferred_until（ISO）格式化为本地「MM-DD HH:mm」；无效值返回空串。 */
+export function formatDeferredUntil(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString(undefined, {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 export function wikiProgressPercent(status: WikiDetail['status'], internalStatus?: string | null): number {
@@ -455,9 +485,9 @@ export const knowledgeApi = {
     get: (wikiId: string): Promise<WikiDetail> =>
       panelPost('/wiki/get', { wiki_id: wikiId }),
 
-    /** 触发异步 ingest（返回后轮询 get 看 status） */
-    ingest: (wikiId: string): Promise<void> =>
-      panelPost('/wiki/ingest', { wiki_id: wikiId }),
+    /** 触发异步 ingest（返回后轮询 get 看 status）；schedule 缺省由后端决定（默认闲时排队）。 */
+    ingest: (wikiId: string, opts?: { schedule?: 'now' | 'offpeak' }): Promise<void> =>
+      panelPost('/wiki/ingest', { wiki_id: wikiId, schedule: opts?.schedule }),
 
     /** 触发 ingest 后轮询 wiki/get，用真实 status/internal_status 驱动进度展示。 */
     ingestWithPolling: async (wikiId: string, callbacks: IngestStreamCallbacks, _teamId: string): Promise<void> => {
@@ -519,6 +549,8 @@ export const knowledgeApi = {
       source_url?: string;
       provider_id?: string;
       page_ids?: string[];
+      /** 执行时机：缺省 offpeak（排队等闲时）；'now' = 立即执行。 */
+      schedule?: 'now' | 'offpeak';
     }): Promise<ImportAndIngestResult> =>
       panelPost('/wiki/import-and-ingest', params),
 
