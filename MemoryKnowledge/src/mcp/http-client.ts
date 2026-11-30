@@ -37,6 +37,17 @@ export async function callApi(
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (opts.token) headers["Authorization"] = `Bearer ${opts.token}`;
 
+  // 本地补丁：知识服务按多租户校验
+  //   service_id 必须走 x-tdai-service-id 请求头
+  //   team_id   必须走请求体
+  const serviceId = process.env.TDAI_SERVICE_ID;
+  if (serviceId) headers["x-tdai-service-id"] = serviceId;
+
+  const payload: Record<string, unknown> = { ...body };
+  if (process.env.TDAI_TEAM_ID && payload.team_id === undefined) {
+    payload.team_id = process.env.TDAI_TEAM_ID;
+  }
+
   log.debug(`POST ${url}`);
 
   let resp: Response;
@@ -44,7 +55,7 @@ export async function callApi(
     resp = await fetch(url, {
       method: "POST",
       headers,
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

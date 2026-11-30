@@ -421,6 +421,11 @@ export async function tryReportCreditFromPath(
     return { attempted: false, ok: false };
   }
 
+  // 本地/开发部署未配置上报端点：直接跳过，不视为失败（与 connectivity 探针的空 URL 语义一致）
+  if (!config.url) {
+    return { attempted: false, ok: false };
+  }
+
   const spaceId = extractSpaceIdFromPath(path);
   if (!spaceId || !usage || Object.keys(usage).length === 0) {
     return { attempted: false, ok: false };

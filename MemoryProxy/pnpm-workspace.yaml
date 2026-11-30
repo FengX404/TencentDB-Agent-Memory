@@ -3,3 +3,6 @@ allowBuilds:
   esbuild: true
   node-pty: true
   protobufjs: true
+permissions:
+  '@clickhouse/client':
+    skills: true

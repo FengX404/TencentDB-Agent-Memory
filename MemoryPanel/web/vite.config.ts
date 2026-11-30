@@ -14,6 +14,10 @@ export default defineConfig({
     alias: {
       '@': resolve(__dirname, 'src'),
     },
+    // graphology 必须全局单例：@react-sigma/core 的 useLoadGraph 会把 app 侧
+    // 构建的 Graph 实例 import 进 sigma 内部 graph，若打包出两份 graphology，
+    // instanceof 失败会走序列化分支并抛 "invalid nodes. Expecting an array"。
+    dedupe: ['graphology', 'sigma', 'graphology-layout-forceatlas2'],
   },
   server: {
     host: '0.0.0.0',
