@@ -5,9 +5,9 @@
  */
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Card, Copy, Form, Input, Justify, MetricsBoard, Modal, SearchBox, Segment, Select, StatusTip, Table, Text } from 'tea-component';
-import { ChevronRightIcon, CodeIcon, DeleteIcon, RefreshIcon, UsergroupIcon, ViewListIcon, ViewModuleIcon } from 'tea-icons-react';
+import { ChevronRightIcon, CodeIcon, DeleteIcon, RefreshIcon, TimeIcon, UsergroupIcon, ViewListIcon, ViewModuleIcon } from 'tea-icons-react';
 import { knowledgeApi } from '@/lib/api/knowledge-api';
-import { isTerminalFailure } from '@/lib/codeGraphPolling';
+import { isDeferredCodeGraph, isTerminalFailure } from '@/lib/codeGraphPolling';
 import { tea } from '@/lib/tea-bridge';
 import AllocateAssetDialog from '@/components/asset/AllocateAssetDialog';
 import { AssetPageHeader } from '@/components/asset/AssetPageHeader';
@@ -76,6 +76,7 @@ export default function CodeSourcesPanel() {
     handleUnbindCode,
     handleRegister,
     handleSync,
+    handleRunNow,
     handleDelete,
     openDetail,
     // computed
@@ -291,13 +292,23 @@ export default function CodeSourcesPanel() {
                           {t('code.action.allocate')}
                         </Button>
                       )}
-                      <Button
-                        type="icon"
-                        tooltip={t('code.action.sync')}
-                        onClick={() => handleSync(source.code_graph_id)}
-                      >
-                        <RefreshIcon size={14} />
-                      </Button>
+                      {isDeferredCodeGraph(source) ? (
+                        <Button
+                          type="icon"
+                          tooltip={t('code.action.runNow')}
+                          onClick={() => handleRunNow(source.code_graph_id)}
+                        >
+                          <TimeIcon size={14} />
+                        </Button>
+                      ) : (
+                        <Button
+                          type="icon"
+                          tooltip={t('code.action.sync')}
+                          onClick={() => handleSync(source.code_graph_id)}
+                        >
+                          <RefreshIcon size={14} />
+                        </Button>
+                      )}
                       <Button
                         type="icon"
                         tooltip={t('code.action.delete')}
@@ -436,8 +447,17 @@ export default function CodeSourcesPanel() {
                             {t('code.action.allocate')}
                           </Button>
                         )}
-                        <Button type="link" onClick={() => handleSync(source.code_graph_id)}>
-                          {t('code.action.sync')}
+                        <Button
+                          type="link"
+                          onClick={() =>
+                            isDeferredCodeGraph(source)
+                              ? handleRunNow(source.code_graph_id)
+                              : handleSync(source.code_graph_id)
+                          }
+                        >
+                          {isDeferredCodeGraph(source)
+                            ? t('code.action.runNow')
+                            : t('code.action.sync')}
                         </Button>
                         <Button
                           type="link"

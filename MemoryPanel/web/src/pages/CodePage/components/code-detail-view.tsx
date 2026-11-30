@@ -4,8 +4,9 @@
  */
 import { useTranslation } from 'react-i18next';
 import { Alert, Button, Card, MetricsBoard, SearchBox, StatusTip, Text } from 'tea-component';
-import { ArrowLeftIcon, CodeIcon, RefreshIcon } from 'tea-icons-react';
+import { ArrowLeftIcon, CodeIcon, RefreshIcon, TimeIcon } from 'tea-icons-react';
 import { AssetMarkdown } from '@/components/asset/AssetMarkdown';
+import { isDeferredCodeGraph } from '@/lib/codeGraphPolling';
 import { formatRepoName } from '../constants/code-constants';
 import { statusLabel } from './code-ui';
 import type { CodeSourcesStore } from '../hooks/useCodeSources';
@@ -16,6 +17,7 @@ export function CodeDetailView({ store }: { store: CodeSourcesStore }) {
     setSubView,
     selected,
     handleSync,
+    handleRunNow,
     searchQuery,
     setSearchQuery,
     searching,
@@ -58,12 +60,21 @@ export function CodeDetailView({ store }: { store: CodeSourcesStore }) {
               {selected && statusLabel(t, selected.status)}
             </div>
             <div className="_codedetail-header-actions">
-              <Button type="primary" onClick={() => handleSync(selected.code_graph_id)}>
-                <span className="_codedetail-inline-icon">
-                  <RefreshIcon size={14} />
-                  {t('code.action.sync')}
-                </span>
-              </Button>
+              {isDeferredCodeGraph(selected) ? (
+                <Button type="primary" onClick={() => handleRunNow(selected.code_graph_id)}>
+                  <span className="_codedetail-inline-icon">
+                    <TimeIcon size={14} />
+                    {t('code.action.runNow')}
+                  </span>
+                </Button>
+              ) : (
+                <Button type="primary" onClick={() => handleSync(selected.code_graph_id)}>
+                  <span className="_codedetail-inline-icon">
+                    <RefreshIcon size={14} />
+                    {t('code.action.sync')}
+                  </span>
+                </Button>
+              )}
             </div>
           </div>
           <div className="_detail-meta-row">

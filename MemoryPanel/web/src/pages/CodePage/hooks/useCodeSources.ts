@@ -420,9 +420,9 @@ export function useCodeSources() {
     await submitCreate();
   };
 
-  const handleSync = async (cgId: string) => {
+  const triggerSync = async (cgId: string, schedule?: 'now' | 'offpeak') => {
     try {
-      const result = await knowledgeApi.code.sync(cgId);
+      const result = await knowledgeApi.code.sync(cgId, { schedule });
       // 用 KS 真值更新跟踪条目：deferred 时保持 pending，轮询会跳过，
       // 由 deferred_until 到点的单次刷新接管。
       const detail = await knowledgeApi.code.get(cgId).catch(() => null);
@@ -452,6 +452,11 @@ export function useCodeSources() {
       tea.notify.error(e);
     }
   };
+
+  const handleSync = (cgId: string) => triggerSync(cgId);
+
+  /** 队列里排队等闲时的条目：跳过闸门，当前时刻直接执行。 */
+  const handleRunNow = (cgId: string) => triggerSync(cgId, 'now');
 
   const handleDelete = async (cgId: string) => {
     const source = sources.find((s) => s.code_graph_id === cgId);
@@ -593,6 +598,7 @@ export function useCodeSources() {
     handleUnbindCode,
     handleRegister,
     handleSync,
+    handleRunNow,
     handleDelete,
     openDetail,
     handleSearch,

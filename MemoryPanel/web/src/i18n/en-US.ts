@@ -505,6 +505,7 @@ export const enUS = {
   'code.action.unbind': 'Unbind',
   'code.action.allocate': 'Allocate',
   'code.action.sync': 'Sync',
+  'code.action.runNow': 'Run now',
   'code.action.delete': 'Delete',
   'code.table.select': 'Select',
   'code.table.selected': 'Selected',

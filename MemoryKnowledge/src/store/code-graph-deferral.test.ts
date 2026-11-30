@@ -127,6 +127,29 @@ describe("CodeGraphService off-peak deferral", () => {
     }
   });
 
+  it("schedule:'now' 可抢跑自身 deferred 排队，普通 sync 仍返回 busy", async () => {
+    vi.setSystemTime(new Date("2026-11-30T10:00:00+08:00"));
+    const row = makeRow();
+    const worker = vi.fn(async () => ({}));
+    const service = makeService(fakeStore(row), worker, vi.fn());
+
+    expect(service.sync("svc-1", "team-1", "cg-test").kind).toBe("ok");
+    expect(row.internal_status).toBe("deferred");
+    // 不带 now 的重复 sync：排队中 → busy
+    expect(service.sync("svc-1", "team-1", "cg-test").kind).toBe("busy");
+
+    // 立即执行：抢跑自己的 deferred 队列
+    const forced = service.sync("svc-1", "team-1", "cg-test", "user-1", { schedule: "now" });
+    expect(forced.kind).toBe("ok");
+    // 入队后 SerialQueue 可能已同步切入 cloning，只要不再是 deferred 即可
+    expect(row.internal_status).not.toBe("deferred");
+    expect(service.countDeferred()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(worker).toHaveBeenCalledTimes(1);
+    expect(row.status).toBe("ready");
+  });
+
   it("create 在高峰期同样排队，schedule:'now' 立即执行", async () => {
     vi.setSystemTime(new Date("2026-11-30T10:00:00+08:00"));
     const deferredRow = makeRow({ code_graph_id: "cg-new", status: "pending" });

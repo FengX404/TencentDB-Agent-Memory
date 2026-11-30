@@ -493,6 +493,7 @@ export const zhCN = {
   'code.action.unbind': '解绑',
   'code.action.allocate': '分配',
   'code.action.sync': '同步',
+  'code.action.runNow': '立即执行',
   'code.action.delete': '删除',
   'code.table.select': '选择',
   'code.table.selected': '已选中',

@@ -298,6 +298,11 @@ export class CodeGraphService {
   }
 
   /** 重新拉取 + 重建（管控显式触发）。memory/team 不匹配返回 not_found；pending/processing 返回 busy。 */
+  /** 是否处于「排队等闲时」的稳定态。 */
+  private isDeferredRow(row: CodeGraphRow): boolean {
+    return row.status === "pending" && (row.internal_status ?? "").startsWith("deferred");
+  }
+
   sync(
     serviceId: string,
     teamId: string,
@@ -307,15 +312,19 @@ export class CodeGraphService {
   ): SyncResult {
     const row = this.store.getCodeGraph(serviceId, teamId, codeGraphId);
     if (!row) return { kind: "not_found" };
-    // 并发拒绝：正在排队/执行中直接拒绝，不覆盖状态、不重复入队、不写 audit。
-    if (row.status === "pending" || row.status === "processing") {
+    const deferredPending = this.isDeferredRow(row);
+    const forceNow = opts?.schedule === "now";
+    // 并发拒绝：正在排队/执行中直接拒绝；但「立即执行」允许抢跑自身的 deferred 排队。
+    if ((row.status === "pending" || row.status === "processing") && !(deferredPending && forceNow)) {
       return { kind: "busy", status: row.status, step: row.internal_status };
     }
+    // 抢跑保留原排队语义：deferred-local 仍走本地构建，其余走 clone+sync。
+    const fromLocalDir = deferredPending && row.internal_status === "deferred-local";
     const nextVersion = row.version + 1;
-    const deferred = this.shouldDefer(opts?.schedule);
+    const deferred = deferredPending && !forceNow ? true : this.shouldDefer(opts?.schedule);
     this.store.updateCodeGraphStatus(serviceId, codeGraphId, {
       status: "pending",
-      internal_status: deferred ? "deferred" : null,
+      internal_status: deferred ? (fromLocalDir ? "deferred-local" : "deferred") : null,
       deferred_until: deferred ? this.nextOffPeakIso() : null,
       sync_error: null,
       version: nextVersion,
@@ -323,11 +332,13 @@ export class CodeGraphService {
     this.audit(
       { ...row, version: nextVersion },
       "ingest",
-      `manual sync${deferred ? " (deferred to off-peak)" : ""}`,
+      `${deferredPending && forceNow ? "run deferred sync now" : "manual sync"}${deferred ? " (deferred to off-peak)" : ""}`,
       requesterUserId,
     );
     const fresh = this.store.getCodeGraph(serviceId, teamId, codeGraphId);
-    if (fresh && !deferred) this.enqueueBuild(fresh);
+    if (fresh && !deferred) {
+      this.enqueueBuild(fresh, fromLocalDir ? { fromLocalDir: true } : undefined);
+    }
     return fresh ? { kind: "ok", row: fresh } : { kind: "not_found" };
   }
 
