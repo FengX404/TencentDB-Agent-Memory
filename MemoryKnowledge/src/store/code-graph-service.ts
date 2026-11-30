@@ -32,6 +32,20 @@ import type { ICredentialStore } from "../source-auth/types.js";
 import { SSH_PROVIDER_ID } from "../code-source/providers/ssh.js";
 import type { AuthMethodKind } from "../code-source/auth-methods/types.js";
 import type { CredentialKind } from "../source-auth/types.js";
+import {
+  describeOffPeakPolicy,
+  isOffPeak,
+  msUntilOffPeak,
+  resolveOffPeakPolicy,
+  type OffPeakPolicyConfig,
+} from "../utils/offpeak-policy.js";
+
+/** 执行时机：offpeak = 排队等闲时（默认）；now = 立即执行。 */
+export type CodeGraphSchedule = "now" | "offpeak";
+
+export interface CodeGraphTriggerOptions {
+  schedule?: CodeGraphSchedule;
+}
 
 export interface CodeGraphBuildContext {
   codeGraphId: string;
@@ -131,6 +145,14 @@ export interface CodeGraphServiceOptions {
    * 由 module.ts 装配时提供（封装 instancePool.delete + closeIndex）。
    */
   releaseInstance?: (codeGraphId: string) => void;
+  /**
+   * 闲时执行闸门策略：
+   *   - undefined → 默认策略（启用，Asia/Shanghai 工作日高峰）
+   *   - null      → 显式关闭闸门
+   */
+  offPeakPolicy?: OffPeakPolicyConfig | null;
+  /** 手动 create/sync/build 的默认调度方式（缺省 'offpeak'）。 */
+  defaultSchedule?: CodeGraphSchedule;
 }
 
 export interface CreateCodeGraphParams {
@@ -166,6 +188,8 @@ export class CodeGraphService {
   private readonly releaseInstance?: (codeGraphId: string) => void;
   private readonly credentialStore?: ICredentialStore;
   private readonly codeSourceRegistry?: CodeGraphServiceOptions["codeSourceRegistry"];
+  private readonly offPeakPolicy: OffPeakPolicyConfig;
+  private readonly defaultSchedule: CodeGraphSchedule;
   /**
    * In-flight delete 标记：delete 命中一个正在排队/执行的资源时置位，
    * worker 在检查点读取以决定中止。仅内存态（同 id 由 SerialQueue 串行 +
@@ -184,6 +208,26 @@ export class CodeGraphService {
     this.releaseInstance = opts.releaseInstance;
     this.credentialStore = opts.credentialStore;
     this.codeSourceRegistry = opts.codeSourceRegistry;
+    this.offPeakPolicy =
+      opts.offPeakPolicy === null
+        ? { ...resolveOffPeakPolicy(), enabled: false }
+        : resolveOffPeakPolicy(opts.offPeakPolicy);
+    this.defaultSchedule = opts.defaultSchedule ?? "offpeak";
+    if (this.offPeakPolicy.enabled) {
+      this.logger?.info?.(`[code-graph] off-peak gate: ${describeOffPeakPolicy(this.offPeakPolicy)}`);
+    }
+  }
+
+  /** 本次触发是否需要排队到闲时。 */
+  private shouldDefer(schedule: CodeGraphSchedule | undefined, now: Date = new Date()): boolean {
+    const effective = schedule ?? this.defaultSchedule;
+    return effective === "offpeak" && this.offPeakPolicy.enabled && !isOffPeak(this.offPeakPolicy, now);
+  }
+
+  /** 下一个闲时起点的 ISO；闸门关闭时返回 null。 */
+  private nextOffPeakIso(now: Date = new Date()): string | null {
+    if (!this.offPeakPolicy.enabled) return null;
+    return new Date(now.getTime() + msUntilOffPeak(this.offPeakPolicy, now)).toISOString();
   }
 
   dirFor(serviceId: string, teamId: string, codeGraphId: string): string {
@@ -195,7 +239,7 @@ export class CodeGraphService {
    * - 已存在（同 memory+team+repo+branch）→ 直接返回已有行，不重复建图。
    * - 新建 → 入库 pending + 后台建图。
    */
-  create(params: CreateCodeGraphParams): { row: CodeGraphRow; existed: boolean } {
+  create(params: CreateCodeGraphParams, opts?: CodeGraphTriggerOptions): { row: CodeGraphRow; existed: boolean } {
     const { row, existed } = this.store.createCodeGraph(params);
     if (!existed) {
       // ① 私有仓：入队前先落凭据（否则 worker 立刻 clone 时凭据还不存在 → 401）。
@@ -224,7 +268,20 @@ export class CodeGraphService {
         );
       }
       this.audit(row, "create", `clone ${row.repo_url}@${row.branch}`, params.user_id);
-      this.enqueueBuild(row);
+      // 手动创建即触发建图：默认同样走闲时闸门，高峰期只落 deferred 队列。
+      const deferred = this.shouldDefer(opts?.schedule);
+      if (deferred) {
+        this.store.updateCodeGraphStatus(row.service_id, row.code_graph_id, {
+          status: "pending",
+          internal_status: "deferred",
+          deferred_until: this.nextOffPeakIso(),
+          sync_error: null,
+        });
+        this.audit(row, "create", "create deferred to off-peak", params.user_id);
+      }
+      const fresh = this.store.getCodeGraphById(row.service_id, row.code_graph_id) ?? row;
+      if (!deferred) this.enqueueBuild(fresh);
+      return { row: fresh, existed };
     }
     return { row, existed };
   }
@@ -241,7 +298,13 @@ export class CodeGraphService {
   }
 
   /** 重新拉取 + 重建（管控显式触发）。memory/team 不匹配返回 not_found；pending/processing 返回 busy。 */
-  sync(serviceId: string, teamId: string, codeGraphId: string, requesterUserId?: string): SyncResult {
+  sync(
+    serviceId: string,
+    teamId: string,
+    codeGraphId: string,
+    requesterUserId?: string,
+    opts?: CodeGraphTriggerOptions,
+  ): SyncResult {
     const row = this.store.getCodeGraph(serviceId, teamId, codeGraphId);
     if (!row) return { kind: "not_found" };
     // 并发拒绝：正在排队/执行中直接拒绝，不覆盖状态、不重复入队、不写 audit。
@@ -249,15 +312,22 @@ export class CodeGraphService {
       return { kind: "busy", status: row.status, step: row.internal_status };
     }
     const nextVersion = row.version + 1;
+    const deferred = this.shouldDefer(opts?.schedule);
     this.store.updateCodeGraphStatus(serviceId, codeGraphId, {
       status: "pending",
-      internal_status: null,
+      internal_status: deferred ? "deferred" : null,
+      deferred_until: deferred ? this.nextOffPeakIso() : null,
       sync_error: null,
       version: nextVersion,
     });
-    this.audit({ ...row, version: nextVersion }, "ingest", "manual sync", requesterUserId);
+    this.audit(
+      { ...row, version: nextVersion },
+      "ingest",
+      `manual sync${deferred ? " (deferred to off-peak)" : ""}`,
+      requesterUserId,
+    );
     const fresh = this.store.getCodeGraph(serviceId, teamId, codeGraphId);
-    if (fresh) this.enqueueBuild(fresh);
+    if (fresh && !deferred) this.enqueueBuild(fresh);
     return fresh ? { kind: "ok", row: fresh } : { kind: "not_found" };
   }
 
@@ -271,7 +341,13 @@ export class CodeGraphService {
    * 用途：① 目录内容已就位、只想重建索引；② 把 failed 的资源修复为 ready
    * （成功分支无条件写 ready + 清 sync_error，对原状态无要求，见设计文档 §3.3）。
    */
-  build(serviceId: string, teamId: string, codeGraphId: string, requesterUserId?: string): BuildResult {
+  build(
+    serviceId: string,
+    teamId: string,
+    codeGraphId: string,
+    requesterUserId?: string,
+    opts?: CodeGraphTriggerOptions,
+  ): BuildResult {
     const row = this.store.getCodeGraph(serviceId, teamId, codeGraphId);
     if (!row) return { kind: "not_found" };
     // 并发拒绝：与 sync 同口径。
@@ -283,16 +359,54 @@ export class CodeGraphService {
       return { kind: "empty_dir" };
     }
     const nextVersion = row.version + 1;
+    const deferred = this.shouldDefer(opts?.schedule);
     this.store.updateCodeGraphStatus(serviceId, codeGraphId, {
       status: "pending",
-      internal_status: null,
+      // 本地构建与 sync 放行时走不同 worker，用 internal_status 记住来源。
+      internal_status: deferred ? "deferred-local" : null,
+      deferred_until: deferred ? this.nextOffPeakIso() : null,
       sync_error: null,
       version: nextVersion,
     });
-    this.audit({ ...row, version: nextVersion }, "ingest", "build from local dir", requesterUserId);
+    this.audit(
+      { ...row, version: nextVersion },
+      "ingest",
+      `build from local dir${deferred ? " (deferred to off-peak)" : ""}`,
+      requesterUserId,
+    );
     const fresh = this.store.getCodeGraph(serviceId, teamId, codeGraphId);
-    if (fresh) this.enqueueBuild(fresh, { fromLocalDir: true });
+    if (fresh && !deferred) this.enqueueBuild(fresh, { fromLocalDir: true });
     return fresh ? { kind: "ok", row: fresh } : { kind: "not_found" };
+  }
+
+  /**
+   * 放行排队中的 deferred code-graph（由 DeferredScheduler 在闲时窗口调用）。
+   * 返回本次实际入队的数量；高峰期调用返回 0。
+   */
+  resumeDeferred(now: Date = new Date()): number {
+    if (this.offPeakPolicy.enabled && !isOffPeak(this.offPeakPolicy, now)) return 0;
+    const rows = this.store.listDeferredCodeGraphs();
+    let resumed = 0;
+    for (const row of rows) {
+      const fromLocalDir = row.internal_status === "deferred-local";
+      this.store.updateCodeGraphStatus(row.service_id, row.code_graph_id, {
+        internal_status: "queued",
+        deferred_until: null,
+      });
+      const fresh = this.store.getCodeGraphById(row.service_id, row.code_graph_id);
+      if (!fresh) continue;
+      this.enqueueBuild(fresh, fromLocalDir ? { fromLocalDir: true } : undefined);
+      resumed++;
+    }
+    if (resumed > 0) {
+      this.logger?.info?.(`[code-graph] off-peak gate released ${resumed} deferred build(s)`);
+    }
+    return resumed;
+  }
+
+  /** 当前排队等闲时的 code-graph 数量（观测/管理用）。 */
+  countDeferred(): number {
+    return this.store.listDeferredCodeGraphs(10_000).length;
   }
 
   /** 目录存在且非空（用于 build 的前置校验）。 */
@@ -434,6 +548,7 @@ export class CodeGraphService {
     this.store.updateCodeGraphStatus(serviceId, codeGraphId, {
       status: "processing",
       internal_status: fromLocalDir ? "indexing" : "cloning",
+      deferred_until: null,
       sync_error: null,
     });
     // 本地构建换 worker；未注入 localWorker 时退化到常规 worker（保守：宁可走原路径也不静默跳过）。

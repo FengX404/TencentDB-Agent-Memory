@@ -473,6 +473,8 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     },
     credentialStore,
     codeSourceRegistry,
+    offPeakPolicy,
+    defaultSchedule: getIngestScheduleDefault(),
   });
 
   // Restart recovery: mark interrupted tasks as failed
@@ -487,6 +489,7 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     offPeakPolicy ?? resolveOffPeakPolicy({ enabled: false });
   const deferredScheduler = new DeferredScheduler({
     wikiService,
+    codeGraphService: cgService,
     policy: schedulerPolicy,
     logger: { info: log.info.bind(log), warn: log.warn.bind(log) },
   });

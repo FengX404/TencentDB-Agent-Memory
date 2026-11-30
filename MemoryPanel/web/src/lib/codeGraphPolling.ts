@@ -15,9 +15,16 @@ export function isTerminalFailure(status: CodeGraphDetail['status']): boolean {
   return status === 'failed' || status === 'missing';
 }
 
-/** 还需要轮询的条目：有 id 且不是失败终态。 */
+/** 排队等闲时：后台尚未执行，轮询只会空转。 */
+export function isDeferredCodeGraph(item: Pick<CodeGraphDetail, 'status' | 'internal_status'>): boolean {
+  return item.status === 'pending' && (item.internal_status ?? '').startsWith('deferred');
+}
+
+/** 还需要轮询的条目：有 id、不是失败终态、且没有在等闲时窗口。 */
 export function pollableItems(items: CodeGraphDetail[]): CodeGraphDetail[] {
-  return items.filter((item) => item.code_graph_id && !isTerminalFailure(item.status));
+  return items.filter(
+    (item) => item.code_graph_id && !isTerminalFailure(item.status) && !isDeferredCodeGraph(item),
+  );
 }
 
 /**

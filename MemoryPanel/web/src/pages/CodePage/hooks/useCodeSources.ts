@@ -6,12 +6,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   knowledgeApi,
+  formatDeferredUntil,
   type CodeGraphDetail,
   type SourceProviderMeta,
 } from '@/lib/api/knowledge-api';
 import {
   applyPollOutcome,
   createPoller,
+  isDeferredCodeGraph,
   mergeTrackedSources,
   pollableItems,
   pollOnce,
@@ -225,6 +227,25 @@ export function useCodeSources() {
   // 不再每 8 秒发一次注定没有变化的请求（issue #1937）。
   const hasPollable = useMemo(() => pollableItems(inFlight).length > 0, [inFlight]);
 
+  // 排队等闲时的条目不做周期轮询；到预计窗口起点后单次刷新，看到真实开跑。
+  const deferredRefetchAt = useMemo(() => {
+    const now = Date.now();
+    const times = displaySources
+      .filter(isDeferredCodeGraph)
+      .map((s) => {
+        const t = s.deferred_until ? Date.parse(s.deferred_until) : NaN;
+        return Number.isFinite(t) ? Math.max(t, now + 15_000) : now + 60_000;
+      });
+    return times.length > 0 ? Math.min(...times) : null;
+  }, [displaySources]);
+
+  useEffect(() => {
+    if (deferredRefetchAt === null || !activeTeamId) return;
+    const delay = Math.min(Math.max(deferredRefetchAt - Date.now() + 3_000, 5_000), 60 * 60 * 1000);
+    const timer = window.setTimeout(() => void fetchSources(), delay);
+    return () => window.clearTimeout(timer);
+  }, [deferredRefetchAt, activeTeamId, fetchSources]);
+
   useEffect(() => {
     if (!activeTeamId || !hasPollable) return;
     const poll = async () => {
@@ -371,6 +392,11 @@ export function useCodeSources() {
         detail,
       ]);
       tea.notify.info(t('code.notify.registered'));
+      if ((detail.internal_status ?? '').startsWith('deferred')) {
+        tea.notify.info(
+          t('code.notify.deferred', { time: formatDeferredUntil(detail.deferred_until) }),
+        );
+      }
       fetchSources();
     } catch (e: unknown) {
       tea.notify.error(e);
@@ -396,18 +422,30 @@ export function useCodeSources() {
 
   const handleSync = async (cgId: string) => {
     try {
-      await knowledgeApi.code.sync(cgId);
-      // sync 是异步的，202 只代表已入队。这里把该仓库放回 inFlight（与 handleRegister 对齐），
-      // 交给上面的 GET 轮询直到 status 回到 ready；否则只会拉一次 teamAssets 快照，
-      // 详情头会永远停在那一刻的「构建中」。
-      const current =
-        sources.find((s) => s.code_graph_id === cgId) ??
-        inFlightRef.current.find((x) => x.code_graph_id === cgId);
-      if (current) {
+      const result = await knowledgeApi.code.sync(cgId);
+      // 用 KS 真值更新跟踪条目：deferred 时保持 pending，轮询会跳过，
+      // 由 deferred_until 到点的单次刷新接管。
+      const detail = await knowledgeApi.code.get(cgId).catch(() => null);
+      if (detail) {
         setInFlight((prev) => [
           ...prev.filter((x) => x.code_graph_id !== cgId),
-          { ...current, status: 'processing' },
+          detail,
         ]);
+      } else {
+        const current =
+          sources.find((s) => s.code_graph_id === cgId) ??
+          inFlightRef.current.find((x) => x.code_graph_id === cgId);
+        if (current) {
+          setInFlight((prev) => [
+            ...prev.filter((x) => x.code_graph_id !== cgId),
+            { ...current, status: 'processing' },
+          ]);
+        }
+      }
+      if (result.deferred) {
+        tea.notify.info(
+          t('code.notify.deferred', { time: formatDeferredUntil(result.deferred_until) }),
+        );
       }
       void fetchSources();
     } catch (e: unknown) {

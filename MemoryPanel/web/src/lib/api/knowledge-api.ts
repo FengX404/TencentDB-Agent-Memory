@@ -121,6 +121,9 @@ export interface CodeGraphDetail {
   service_url: string | null;
   summary: string | null;
   status: 'pending' | 'processing' | 'ready' | 'failed' | 'missing';
+  internal_status?: string | null;
+  /** 排队等闲时执行的预计时间（ISO）；仅 internal_status=deferred* 时有值。 */
+  deferred_until?: string | null;
   sync_error: string | null;
   version: string;
   owner_user_id: string | null;
@@ -128,6 +131,14 @@ export interface CodeGraphDetail {
   last_sync_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface CodeGraphSyncResult {
+  code_graph_id: string;
+  status: string;
+  /** true = 高峰期入队，等待闲时窗口执行。 */
+  deferred?: boolean;
+  deferred_until?: string | null;
 }
 
 /**
@@ -681,9 +692,9 @@ export const knowledgeApi = {
     registerMeta: (teamId: string, codeGraphId: string): Promise<void> =>
       panelPost('/code-graph/register-meta', { team_id: teamId, code_graph_id: codeGraphId }),
 
-    /** 触发 sync（异步，同 ingest 轮询 get） */
-    sync: (codeGraphId: string): Promise<void> =>
-      panelPost('/code-graph/sync', { code_graph_id: codeGraphId }),
+    /** 触发 sync（异步，同 ingest 轮询 get）；缺省排队到闲时。 */
+    sync: (codeGraphId: string, opts?: { schedule?: 'now' | 'offpeak' }): Promise<CodeGraphSyncResult> =>
+      panelPost('/code-graph/sync', { code_graph_id: codeGraphId, schedule: opts?.schedule }),
 
     /** 删除 */
     delete: (codeGraphId: string): Promise<void> =>

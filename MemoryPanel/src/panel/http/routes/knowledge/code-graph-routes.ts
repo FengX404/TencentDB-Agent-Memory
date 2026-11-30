@@ -60,12 +60,16 @@ export function registerKnowledgeCodeGraphRoutes(api: Hono, deps: PanelDeps): vo
     const providerId = str(body, 'provider_id') ?? undefined;
     const secret = str(body, 'secret') ?? undefined;
     const username = str(body, 'username') ?? undefined;
+    // 执行时机透传 KS：缺省由 KS 决定（默认排队到闲时）。
+    const schedule =
+      body.schedule === 'now' ? 'now' : body.schedule === 'offpeak' ? 'offpeak' : undefined;
     const kc = deps.knowledgeClientFactory(ctx.instanceId);
     try {
       const detail = await kc.codeGraphCreate(teamId, repoUrl, branch, gate.userId, repoName, {
         providerId,
         secret,
         username,
+        schedule,
       });
       // stash owner key 供 status-callback ready 时以 owner 身份注册 meta asset
       // （callback 是 S2S、无 user_key；详见 knowledge-task-registry.ts）
@@ -187,7 +191,10 @@ export function registerKnowledgeCodeGraphRoutes(api: Hono, deps: PanelDeps): vo
     const gate = await requireKnowledgeRead(deps, c, ctx, cgId, { action: 'write', allowInFlightCodeOwner: true });
     if ('error' in gate) return gate.error;
     const kc = deps.knowledgeClientFactory(ctx.instanceId);
-    return runKs(c, () => kc.codeGraphSync(cgId));
+    // 执行时机透传 KS：缺省由 KS 决定（默认排队到闲时）。
+    const schedule =
+      body.schedule === 'now' ? 'now' : body.schedule === 'offpeak' ? 'offpeak' : undefined;
+    return runKs(c, () => kc.codeGraphSync(cgId, { schedule }));
   });
 
   // C5 delete — 删三处：KS + entity_knowledge 明细 + meta_asset（见 §0.6）

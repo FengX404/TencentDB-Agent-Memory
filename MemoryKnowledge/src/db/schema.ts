@@ -32,6 +32,8 @@ export const knowledgeCodeGraph = sqliteTable(
     visibility: text("visibility").notNull().default("team"),
     status: text("status").notNull().default("pending"),
     internalStatus: text("internal_status"),
+    /** 排队等闲时执行的预计时间（ISO）；仅 internal_status 为 deferred* 时有值。 */
+    deferredUntil: text("deferred_until"),
     syncError: text("sync_error"),
     statsJson: text("stats_json"),
     serviceUrl: text("service_url"),

@@ -13,7 +13,7 @@
  *   - Status state machine + restart recovery.
  */
 
-import { eq, and, isNull, desc, asc, sql, type SQL } from "drizzle-orm";
+import { eq, and, isNull, desc, asc, sql, like, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import {
   knowledgeCodeGraph,
@@ -185,6 +185,23 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
     return rows.map((r) => this.mapCgRow(r));
   }
 
+  listDeferredCodeGraphs(limit = 100): CodeGraphRow[] {
+    return this.db
+      .select()
+      .from(knowledgeCodeGraph)
+      .where(
+        and(
+          eq(knowledgeCodeGraph.status, "pending"),
+          like(knowledgeCodeGraph.internalStatus, "deferred%"),
+          isNull(knowledgeCodeGraph.deletedAt),
+        ),
+      )
+      .orderBy(asc(knowledgeCodeGraph.updatedAt))
+      .limit(limit)
+      .all()
+      .map((r) => this.mapCgRow(r));
+  }
+
   countCodeGraphs(serviceId: string, teamId: string, opts?: CountOpts): number {
     const conditions: SQL[] = [
       eq(knowledgeCodeGraph.serviceId, serviceId),
@@ -206,6 +223,7 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
     const set: Record<string, unknown> = { updatedAt: nowIso() };
     if (patch.status !== undefined) set.status = patch.status;
     if (patch.internal_status !== undefined) set.internalStatus = patch.internal_status;
+    if (patch.deferred_until !== undefined) set.deferredUntil = patch.deferred_until;
     if (patch.sync_error !== undefined) set.syncError = patch.sync_error;
     if (patch.commit_hash !== undefined) set.commitHash = patch.commit_hash;
     if (patch.stats_json !== undefined) set.statsJson = patch.stats_json;
@@ -550,7 +568,10 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
     const a = this.db
       .update(knowledgeCodeGraph)
       .set({ status: "failed", syncError: reason, updatedAt: ts })
-      .where(sql`status IN ('pending','processing')`)
+      // deferred*（排队等闲时）是持久态而非在途任务，重启后继续由调度器放行。
+      .where(
+        sql`status IN ('pending','processing') AND (internal_status IS NULL OR internal_status NOT LIKE 'deferred%')`,
+      )
       .run();
     const b = this.db
       .update(knowledgeWiki)
@@ -632,6 +653,7 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
       visibility: r.visibility,
       status: r.status as SyncStatus,
       internal_status: r.internalStatus,
+      deferred_until: r.deferredUntil ?? null,
       sync_error: r.syncError,
       stats_json: r.statsJson,
       service_url: r.serviceUrl ?? null,

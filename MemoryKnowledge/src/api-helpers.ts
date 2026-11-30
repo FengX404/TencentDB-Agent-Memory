@@ -156,6 +156,9 @@ export interface CodeGraphDetail {
   service_url: string | null;
   summary: string | null;
   status: string;
+  internal_status: string | null;
+  /** 排队等闲时执行的预计时间（ISO）；仅 deferred 时有值。 */
+  deferred_until: string | null;
   sync_error: string | null;
   version: string;
   owner_user_id: string | null;
@@ -184,6 +187,8 @@ export function toCodeGraphDetail(row: CodeGraphRow): CodeGraphDetail {
     service_url: row.service_url ?? null,
     summary: row.summary ?? null,
     status: row.status,
+    internal_status: row.internal_status,
+    deferred_until: row.deferred_until,
     sync_error: row.sync_error,
     version: toExternalVersion(row.version),
     owner_user_id: row.owner_user_id,

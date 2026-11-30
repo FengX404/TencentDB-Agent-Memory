@@ -200,6 +200,8 @@ export function createCodeGraphRoutes(deps: CodeGraphRouteDeps): Hono {
     const providerId = typeof body.provider_id === "string" ? body.provider_id : undefined;
     const secret = typeof body.secret === "string" ? body.secret : undefined;
     const username = typeof body.username === "string" ? body.username : undefined;
+    const schedule =
+      body.schedule === "now" ? "now" : body.schedule === "offpeak" ? "offpeak" : undefined;
     if (providerId && providerId !== SSH_PROVIDER_ID && !secret) {
       return c.json(wrapError(400, "secret is required when provider_id is set"), 400);
     }
@@ -215,7 +217,7 @@ export function createCodeGraphRoutes(deps: CodeGraphRouteDeps): Hono {
       agent_id: idFields.agent_id,
       task_id: idFields.task_id,
       credential: providerId && secret ? { provider_id: providerId, secret, username } : undefined,
-    });
+    }, { schedule });
 
     // Persist service_url (tools self-discovery base; resource selected via
     // knowledge_id in request body, so the URL is service-level, not
@@ -288,13 +290,24 @@ export function createCodeGraphRoutes(deps: CodeGraphRouteDeps): Hono {
     const row = cgService.getById(serviceId, cgId);
     if (!row) return c.json(wrapError(404, "code graph not found"), 404);
 
-    const result = cgService.sync(serviceId, row.team_id, cgId, requesterUserId);
+    const result = cgService.sync(serviceId, row.team_id, cgId, requesterUserId, {
+      schedule:
+        body.schedule === "now" ? "now" : body.schedule === "offpeak" ? "offpeak" : undefined,
+    });
     if (result.kind === "not_found") return c.json(wrapError(404, "code graph not found"), 404);
     if (result.kind === "busy") {
       // 并发拒绝：干净最小的 409 响应体（调用方用 code 判断，不 parse message）。
       return c.json({ code: 409, message: "busy", data: { status: result.status, step: result.step } }, 409);
     }
-    return c.json(wrapOk({ code_graph_id: result.row.code_graph_id, status: result.row.status }), 202);
+    return c.json(
+      wrapOk({
+        code_graph_id: result.row.code_graph_id,
+        status: result.row.status,
+        deferred: result.row.internal_status === "deferred",
+        deferred_until: result.row.deferred_until,
+      }),
+      202,
+    );
   });
 
   /**
@@ -318,7 +331,10 @@ export function createCodeGraphRoutes(deps: CodeGraphRouteDeps): Hono {
     const row = cgService.getById(serviceId, cgId);
     if (!row) return c.json(wrapError(404, "code graph not found"), 404);
 
-    const result = cgService.build(serviceId, row.team_id, cgId, requesterUserId);
+    const result = cgService.build(serviceId, row.team_id, cgId, requesterUserId, {
+      schedule:
+        body.schedule === "now" ? "now" : body.schedule === "offpeak" ? "offpeak" : undefined,
+    });
     if (result.kind === "not_found") return c.json(wrapError(404, "code graph not found"), 404);
     if (result.kind === "busy") {
       // 并发拒绝：与 /sync 同口径的 409（调用方用 code 判断，不 parse message）。

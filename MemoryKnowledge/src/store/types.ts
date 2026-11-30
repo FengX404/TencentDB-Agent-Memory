@@ -42,6 +42,7 @@ export interface CodeGraphRow {
   visibility: string;
   status: SyncStatus;
   internal_status: string | null;
+  deferred_until: string | null;
   sync_error: string | null;
   stats_json: string | null;
   service_url: string | null;
@@ -70,6 +71,7 @@ export interface CreateCodeGraphInput {
 export interface CodeGraphStatusPatch {
   status?: SyncStatus;
   internal_status?: string | null;
+  deferred_until?: string | null;
   sync_error?: string | null;
   commit_hash?: string | null;
   last_sync_at?: string | null;
@@ -216,6 +218,8 @@ export interface IKnowledgeStore {
   getCodeGraph(serviceId: string, teamId: string, codeGraphId: string): CodeGraphRow | null;
   getCodeGraphById(serviceId: string, codeGraphId: string): CodeGraphRow | null;
   listCodeGraphs(serviceId: string, teamId: string, opts?: ListOpts): CodeGraphRow[];
+  /** 所有排队等闲时（status=pending 且 internal_status 以 deferred 开头）的 code-graph。 */
+  listDeferredCodeGraphs(limit?: number): CodeGraphRow[];
   countCodeGraphs(serviceId: string, teamId: string, opts?: CountOpts): number;
   updateCodeGraphStatus(serviceId: string, codeGraphId: string, patch: CodeGraphStatusPatch): void;
   deleteCodeGraph(serviceId: string, teamId: string, codeGraphId: string): boolean;

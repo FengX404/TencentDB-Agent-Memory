@@ -182,6 +182,9 @@ export interface CodeGraphDetail {
   service_url: string | null;
   summary: string | null;
   status: 'pending' | 'processing' | 'ready' | 'failed';
+  internal_status?: string | null;
+  /** 排队等闲时执行的预计时间（ISO）；仅 internal_status=deferred* 时有值。 */
+  deferred_until?: string | null;
   sync_error: string | null;
   version: string;
   owner_user_id: string | null;
@@ -199,6 +202,9 @@ export interface CodeGraphListResult {
 export interface CodeGraphSyncResult {
   code_graph_id: string;
   status: string;
+  /** true = 高峰期入队，等待闲时窗口执行。 */
+  deferred?: boolean;
+  deferred_until?: string | null;
 }
 
 export interface CodeGraphToolResult {
@@ -343,11 +349,11 @@ export interface KnowledgeClientPort {
     branch?: string,
     userId?: string,
     repoName?: string,
-    opts?: { providerId?: string; secret?: string; username?: string },
+    opts?: { providerId?: string; secret?: string; username?: string; schedule?: 'now' | 'offpeak' },
   ): Promise<CodeGraphDetail>;
   codeGraphList(teamId: string, opts?: { status?: string; limit?: number; offset?: number }): Promise<CodeGraphListResult>;
   codeGraphGet(codeGraphId: string): Promise<CodeGraphDetail>;
-  codeGraphSync(codeGraphId: string): Promise<CodeGraphSyncResult>;
+  codeGraphSync(codeGraphId: string, opts?: { schedule?: 'now' | 'offpeak' }): Promise<CodeGraphSyncResult>;
   codeGraphDelete(codeGraphIds: string[]): Promise<BatchDeleteResult>;
   codeGraphUpdateMeta(codeGraphId: string, patch: { repo_name?: string; summary?: string | null }): Promise<CodeGraphDetail>;
   codeGraphQuery(codeGraphId: string, tool: string, params: Record<string, unknown>): Promise<CodeGraphToolResult>;

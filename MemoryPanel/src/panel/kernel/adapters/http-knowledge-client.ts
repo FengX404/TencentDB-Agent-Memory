@@ -325,7 +325,7 @@ export class HttpKnowledgeClient implements KnowledgeClientPort {
     branch?: string,
     userId?: string,
     repoName?: string,
-    opts?: { providerId?: string; secret?: string; username?: string },
+    opts?: { providerId?: string; secret?: string; username?: string; schedule?: 'now' | 'offpeak' },
   ): Promise<CodeGraphDetail> {
     return this.post('/v3/code-graph/create', {
       team_id: teamId,
@@ -333,6 +333,7 @@ export class HttpKnowledgeClient implements KnowledgeClientPort {
       repo_url: repoUrl,
       branch: branch ?? 'main',
       repo_name: repoName,
+      schedule: opts?.schedule,
       ...(opts?.providerId && opts.secret
         ? {
             provider_id: opts.providerId,
@@ -351,8 +352,8 @@ export class HttpKnowledgeClient implements KnowledgeClientPort {
     return this.post('/v3/code-graph/get', { code_graph_id: codeGraphId });
   }
 
-  async codeGraphSync(codeGraphId: string): Promise<CodeGraphSyncResult> {
-    return this.post('/v3/code-graph/sync', { code_graph_id: codeGraphId });
+  async codeGraphSync(codeGraphId: string, opts?: { schedule?: 'now' | 'offpeak' }): Promise<CodeGraphSyncResult> {
+    return this.post('/v3/code-graph/sync', { code_graph_id: codeGraphId, schedule: opts?.schedule });
   }
 
   async codeGraphDelete(codeGraphIds: string[]): Promise<BatchDeleteResult> {
