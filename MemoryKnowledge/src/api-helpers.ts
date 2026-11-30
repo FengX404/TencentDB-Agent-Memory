@@ -105,6 +105,8 @@ export interface WikiDetail {
   summary: string | null;
   status: string;
   internal_status: string | null;
+  /** 排队等闲时的预计执行时间（ISO）；非 deferred 时为 null。 */
+  deferred_until: string | null;
   sync_error: string | null;
   version: string;
   owner_user_id: string | null;
@@ -125,6 +127,7 @@ export function toWikiDetail(row: WikiRow): WikiDetail {
     summary: row.summary ?? null,
     status: row.status,
     internal_status: row.internal_status,
+    deferred_until: row.deferred_until,
     sync_error: row.sync_error,
     version: toExternalVersion(row.version),
     owner_user_id: row.owner_user_id,

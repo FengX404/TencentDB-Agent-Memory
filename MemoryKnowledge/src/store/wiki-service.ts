@@ -32,6 +32,14 @@ import type {
   CountOpts,
 } from "./types.js";
 import { BuildQueue } from "./build-queue.js";
+import type { IngestSchedule } from "../config.js";
+import {
+  isOffPeak,
+  msUntilOffPeak,
+  resolveOffPeakPolicy,
+  describeOffPeakPolicy,
+  type OffPeakPolicyConfig,
+} from "../utils/offpeak-policy.js";
 import {
   initIndexDb,
   withWriteDb,
@@ -88,6 +96,13 @@ export type IngestResult =
  */
 export interface IngestOptions {
   onBusy?: "reject" | "replace";
+  /**
+   * 执行时机：
+   *   - 'offpeak'（默认）：高峰期只把行标为 deferred 排队，等进入闲时窗口由
+   *     DeferredScheduler 放行；已在闲时则立即入队。
+   *   - 'now'：跳过闸门，立即入队（UI「立即执行」）。
+   */
+  schedule?: IngestSchedule;
 }
 
 export interface WikiServiceLogger {
@@ -102,6 +117,14 @@ export interface WikiServiceOptions {
   worker: WikiWorker;
   queue?: BuildQueue;
   logger?: WikiServiceLogger;
+  /**
+   * 闲时执行闸门策略：
+   *   - undefined → 使用默认策略（启用，Asia/Shanghai 工作日高峰）
+   *   - null      → 显式关闭闸门
+   */
+  offPeakPolicy?: OffPeakPolicyConfig | null;
+  /** 手动 ingest 的默认调度方式（缺省 'offpeak'）。 */
+  defaultSchedule?: IngestSchedule;
   /** Callback config for TMC status notifications. Optional. */
   callbackConfig?: {
     tmcCallbackUrl: string;
@@ -270,6 +293,8 @@ export class WikiService {
   private readonly worker: WikiWorker;
   private readonly queue: BuildQueue;
   private readonly logger?: WikiServiceLogger;
+  private readonly offPeakPolicy: OffPeakPolicyConfig;
+  private readonly defaultSchedule: IngestSchedule;
   private readonly callbackConfig?: {
     tmcCallbackUrl: string;
     resolveLlm: (serviceId: string) => import("../config.js").LlmConfig;
@@ -304,6 +329,12 @@ export class WikiService {
     this.queue = opts.queue ?? new BuildQueue();
     this.logger = opts.logger;
     this.callbackConfig = opts.callbackConfig;
+    this.offPeakPolicy =
+      opts.offPeakPolicy === null ? { ...resolveOffPeakPolicy(), enabled: false } : resolveOffPeakPolicy(opts.offPeakPolicy);
+    this.defaultSchedule = opts.defaultSchedule ?? "offpeak";
+    if (this.offPeakPolicy.enabled) {
+      this.logger?.info?.(`[wiki] off-peak gate: ${describeOffPeakPolicy(this.offPeakPolicy)}`);
+    }
   }
 
   dirFor(serviceId: string, teamId: string, wikiId: string): string {
@@ -377,17 +408,63 @@ export class WikiService {
     }
 
     const nextVersion = row.version + 1;
+    // 闲时闸门：高峰期只落 deferred 状态（SQLite 即持久化队列），等调度器放行；
+    // 已在闲时或显式 schedule:'now' 则照旧立即入队。
+    const schedule = opts?.schedule ?? this.defaultSchedule;
+    const deferred = schedule === "offpeak" && this.offPeakPolicy.enabled && !isOffPeak(this.offPeakPolicy);
     this.store.updateWikiStatus(serviceId, wikiId, {
       status: "pending",
-      internal_status: null,
+      internal_status: deferred ? "deferred" : null,
+      deferred_until: deferred ? this.nextOffPeakIso() : null,
       sync_error: null,
       version: nextVersion,
     });
-    this.audit({ ...row, version: nextVersion }, "ingest", inFlight ? "ingest (replace)" : "manual ingest", requesterUserId);
+    this.audit(
+      { ...row, version: nextVersion },
+      "ingest",
+      `${inFlight ? "ingest (replace)" : "manual ingest"}${deferred ? " (deferred to off-peak)" : ""}`,
+      requesterUserId,
+    );
     const fresh = this.store.getWiki(serviceId, teamId, wikiId);
-    if (fresh) this.enqueueBuild(fresh);
+    if (fresh && !deferred) this.enqueueBuild(fresh);
     if (!fresh) return { kind: "not_found" };
     return inFlight ? { kind: "queued", row: fresh } : { kind: "ok", row: fresh };
+  }
+
+  /**
+   * 放行排队中的 deferred wiki（由 DeferredScheduler 在闲时窗口调用）。
+   * 返回本次实际入队的数量；高峰期调用会直接返回 0。
+   * 幂等：入队时把 internal_status 从 deferred 改为 queued，重复调用不会重复入队。
+   */
+  resumeDeferred(now: Date = new Date()): number {
+    if (this.offPeakPolicy.enabled && !isOffPeak(this.offPeakPolicy, now)) return 0;
+    const rows = this.store.listDeferredWikis();
+    let resumed = 0;
+    for (const row of rows) {
+      this.store.updateWikiStatus(row.service_id, row.wiki_id, {
+        internal_status: "queued",
+        deferred_until: null,
+      });
+      const fresh = this.store.getWikiById(row.service_id, row.wiki_id);
+      if (!fresh) continue;
+      this.enqueueBuild(fresh);
+      resumed++;
+    }
+    if (resumed > 0) {
+      this.logger?.info?.(`[wiki] off-peak gate released ${resumed} deferred wiki build(s)`);
+    }
+    return resumed;
+  }
+
+  /** 当前排队等闲时的 wiki 数量（观测/管理用）。 */
+  countDeferred(): number {
+    return this.store.listDeferredWikis(10_000).length;
+  }
+
+  /** 下一个闲时起点的 ISO 时间；闸门关闭时返回 null。 */
+  private nextOffPeakIso(now: Date = new Date()): string | null {
+    if (!this.offPeakPolicy.enabled) return null;
+    return new Date(now.getTime() + msUntilOffPeak(this.offPeakPolicy, now)).toISOString();
   }
 
   /** sync 语义 = 重跑 ingest（管控显式触发）。保持 reject 语义不变。 */
@@ -1365,6 +1442,7 @@ export class WikiService {
     this.store.updateWikiStatus(serviceId, wikiId, {
       status: "processing",
       internal_status: "scanning",
+      deferred_until: null,
       sync_error: null,
     });
     // 进度/终态 callback 共用同一代际，Panel 可拒绝 clear 后的迟到 progress

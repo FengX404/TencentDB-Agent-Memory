@@ -80,6 +80,9 @@ export type {
 export { AutoSyncScheduler, resolveAutoSyncConfig } from "./auto-sync-scheduler.js";
 export type { AutoSyncConfig, AutoSyncSchedulerDeps, WikiImporter } from "./auto-sync-scheduler.js";
 
+export { DeferredScheduler } from "./deferred-scheduler.js";
+export type { DeferredSchedulerOptions, DeferredSchedulerStatus } from "./deferred-scheduler.js";
+
 export { toCodeGraphTarget, toWikiTarget, targetKey } from "./auto-sync-target.js";
 export type { SyncTarget, SyncTargetKind } from "./auto-sync-target.js";
 

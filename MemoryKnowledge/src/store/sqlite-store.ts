@@ -13,7 +13,7 @@
  *   - Status state machine + restart recovery.
  */
 
-import { eq, and, isNull, desc, sql, type SQL } from "drizzle-orm";
+import { eq, and, isNull, desc, asc, sql, type SQL } from "drizzle-orm";
 import type { Db } from "../db/client.js";
 import {
   knowledgeCodeGraph,
@@ -398,6 +398,7 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
     const set: Record<string, unknown> = { updatedAt: nowIso() };
     if (patch.status !== undefined) set.status = patch.status;
     if (patch.internal_status !== undefined) set.internalStatus = patch.internal_status;
+    if (patch.deferred_until !== undefined) set.deferredUntil = patch.deferred_until;
     if (patch.sync_error !== undefined) set.syncError = patch.sync_error;
     if (patch.page_count !== undefined) set.pageCount = patch.page_count;
     if (patch.last_sync_at !== undefined) set.lastSyncAt = patch.last_sync_at;
@@ -554,9 +555,31 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
     const b = this.db
       .update(knowledgeWiki)
       .set({ status: "failed", syncError: reason, updatedAt: ts })
-      .where(sql`status IN ('pending','processing')`)
+      // deferred（排队等闲时）是持久态而非在途任务：不能随重启标 failed，
+      // 否则排队任务会丢。由 DeferredScheduler 启动后继续调度。
+      .where(
+        sql`status IN ('pending','processing') AND (internal_status IS NULL OR internal_status <> 'deferred')`,
+      )
       .run();
     return a.changes + b.changes;
+  }
+
+  /** 排队等闲时执行的 wiki（status=pending 且 internal_status='deferred'）。 */
+  listDeferredWikis(limit = 100): WikiRow[] {
+    return this.db
+      .select()
+      .from(knowledgeWiki)
+      .where(
+        and(
+          eq(knowledgeWiki.status, "pending"),
+          eq(knowledgeWiki.internalStatus, "deferred"),
+          isNull(knowledgeWiki.deletedAt),
+        ),
+      )
+      .orderBy(asc(knowledgeWiki.updatedAt))
+      .limit(limit)
+      .all()
+      .map((r) => this.mapWikiRow(r));
   }
 
   /** All ready code-graphs (with service_id) so module.ts can rebuild per-tenant dirs. */
@@ -636,6 +659,7 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
       visibility: r.visibility,
       status: r.status as SyncStatus,
       internal_status: r.internalStatus,
+      deferred_until: r.deferredUntil ?? null,
       sync_error: r.syncError,
       page_count: r.pageCount,
       service_url: r.serviceUrl ?? null,

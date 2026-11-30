@@ -100,6 +100,8 @@ export interface WikiRow {
   visibility: string;
   status: WikiStatus;
   internal_status: string | null;
+  /** 排队等闲时的预计执行时间（ISO）；非 deferred 时为 null。 */
+  deferred_until: string | null;
   sync_error: string | null;
   page_count: number | null;
   service_url: string | null;
@@ -128,6 +130,7 @@ export interface CreateWikiInput {
 export interface WikiStatusPatch {
   status?: WikiStatus;
   internal_status?: string | null;
+  deferred_until?: string | null;
   sync_error?: string | null;
   page_count?: number | null;
   last_sync_at?: string | null;
@@ -223,6 +226,8 @@ export interface IKnowledgeStore {
   getWiki(serviceId: string, teamId: string, wikiId: string): WikiRow | null;
   getWikiById(serviceId: string, wikiId: string): WikiRow | null;
   listWikis(serviceId: string, teamId: string, opts?: ListOpts): WikiRow[];
+  /** 所有排队等闲时（status=pending 且 internal_status='deferred'）的 wiki，按 updated_at 升序。 */
+  listDeferredWikis(limit?: number): WikiRow[];
   countWikis(serviceId: string, teamId: string, opts?: CountOpts): number;
   updateWikiStatus(serviceId: string, wikiId: string, patch: WikiStatusPatch): void;
   deleteWiki(serviceId: string, teamId: string, wikiId: string): boolean;

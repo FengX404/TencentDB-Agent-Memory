@@ -28,6 +28,7 @@ import type { CodeGraphService, SyncResult } from "./code-graph-service.js";
 import type { IKnowledgeStore } from "./types.js";
 import { toCodeGraphTarget, toWikiTarget, type SyncTarget } from "./auto-sync-target.js";
 import type { ICredentialStore, SourceCredential } from "../source-auth/types.js";
+import { isOffPeak, type OffPeakPolicyConfig } from "../utils/offpeak-policy.js";
 
 const log = createLogger("auto-sync-scheduler");
 
@@ -85,6 +86,11 @@ export interface AutoSyncSchedulerDeps {
   wikiImporter?: WikiImporter;
   /** 外部来源凭据存储；未注入时 wiki 同步目标一律跳过。 */
   credentialStore?: ICredentialStore;
+  /**
+   * 闲时闸门：高峰期跳过本轮扫描（下个周期自然重试），
+   * 与 wiki 手动 ingest / MemoryCore pipeline 共用同一套 TDAI_OFFPEAK_* 窗口。
+   */
+  offPeakPolicy?: OffPeakPolicyConfig | null;
 }
 
 export interface AutoSyncStatus {
@@ -104,6 +110,7 @@ export class AutoSyncScheduler {
   private readonly config: AutoSyncConfig;
   private readonly wikiImporter?: WikiImporter;
   private readonly credentialStore?: ICredentialStore;
+  private readonly offPeakPolicy?: OffPeakPolicyConfig | null;
 
   /** 启动延迟 + 周期 scan 的 timer。 */
   private startupTimer: ReturnType<typeof setTimeout> | null = null;
@@ -130,6 +137,7 @@ export class AutoSyncScheduler {
     this.config = deps.config;
     this.wikiImporter = deps.wikiImporter;
     this.credentialStore = deps.credentialStore;
+    this.offPeakPolicy = deps.offPeakPolicy;
   }
 
   /**
@@ -220,6 +228,11 @@ export class AutoSyncScheduler {
   private async scan(): Promise<void> {
     if (this.scanning) {
       log.debug("[auto-sync] previous scan still running, skip this round");
+      return;
+    }
+    // 闲时闸门：高峰期不扫描（不入队），下个周期再试；手动触发同样遵守。
+    if (this.offPeakPolicy?.enabled && !isOffPeak(this.offPeakPolicy)) {
+      log.info("[auto-sync] peak window, deferring scan to off-peak");
       return;
     }
     this.scanning = true;

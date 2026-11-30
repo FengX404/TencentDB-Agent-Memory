@@ -9,6 +9,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import 'dotenv/config';
 
+import { resolveOffPeakPolicy, type OffPeakPolicyConfig } from "./utils/offpeak-policy.js";
+
 /** Expand leading ~/ to the user's home directory. */
 function expandHome(filepath: string): string {
   if (filepath.startsWith("~/")) {
@@ -246,4 +248,36 @@ export function loadConfig(): ServiceConfig {
       stream: process.env.LLM_STREAM === "true",
     },
   };
+}
+
+/**
+ * 闲时执行闸门策略（后台 wiki / code-graph 整理任务）。
+ *
+ * 与 MemoryCore 共用同一套环境变量，部署时可复用同一份 .env：
+ *   - TDAI_OFFPEAK_ENABLED: on/off（缺省 on）
+ *   - TDAI_OFFPEAK_TIMEZONE: IANA 时区（缺省 Asia/Shanghai）
+ * 高峰窗口使用默认值（工作日 09:00-12:00 / 14:00-18:00），与 MemoryCore 一致。
+ */
+export function getOffPeakPolicy(env: NodeJS.ProcessEnv = process.env): OffPeakPolicyConfig {
+  const rawEnabled = env.TDAI_OFFPEAK_ENABLED;
+  const enabled =
+    rawEnabled === undefined || rawEnabled.trim() === ""
+      ? undefined
+      : !["off", "0", "false"].includes(rawEnabled.trim().toLowerCase());
+  return resolveOffPeakPolicy({
+    ...(enabled === undefined ? {} : { enabled }),
+    timezone: env.TDAI_OFFPEAK_TIMEZONE?.trim() || undefined,
+  });
+}
+
+/** 手动 ingest 的执行时机。 */
+export type IngestSchedule = "now" | "offpeak";
+
+/**
+ * 手动 ingest 默认调度方式。
+ * 默认 offpeak（入队等待闲时）；KNOWLEDGE_INGEST_DEFER_DEFAULT=now 可恢复立即执行。
+ */
+export function getIngestScheduleDefault(env: NodeJS.ProcessEnv = process.env): IngestSchedule {
+  const raw = (env.KNOWLEDGE_INGEST_DEFER_DEFAULT ?? "").trim().toLowerCase();
+  return raw === "now" || raw === "immediate" || raw === "false" ? "now" : "offpeak";
 }

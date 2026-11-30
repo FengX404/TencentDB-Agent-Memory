@@ -155,7 +155,7 @@ export function createApp() {
 }
 
 async function startServer(): Promise<void> {
-  const { app, config, knowledgeTelemetry } = createApp();
+  const { app, config, knowledgeModule, knowledgeTelemetry } = createApp();
   await knowledgeTelemetry.initialize();
 
   log.info(`Starting knowledge service on port ${config.port}`);
@@ -182,6 +182,8 @@ async function startServer(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     log.info(`Received ${signal}, shutting down`);
+    knowledgeModule.deferredScheduler.stop();
+    knowledgeModule.autoSyncScheduler.stop();
     await knowledgeTelemetry.shutdown();
     server.close(() => process.exit(0));
   };

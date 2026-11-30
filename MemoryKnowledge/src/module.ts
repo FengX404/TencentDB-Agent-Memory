@@ -26,7 +26,10 @@ import { indexProject, openIndex, syncIndex, getStats, closeIndex, type CodeGrap
 import { SourceFetcherRegistry } from "./source-fetcher/index.js";
 import { createLogger } from "./logger.js";
 import type { LlmConfig } from "./config.js";
-import { getGlobalLlmConcurrency } from "./config.js";
+import { getGlobalLlmConcurrency, getOffPeakPolicy, getIngestScheduleDefault } from "./config.js";
+import type { OffPeakPolicyConfig } from "./utils/offpeak-policy.js";
+import { resolveOffPeakPolicy } from "./utils/offpeak-policy.js";
+import { DeferredScheduler } from "./store/deferred-scheduler.js";
 import { buildProgressFn } from "./callback.js";
 import {
   AutoSyncScheduler,
@@ -92,6 +95,11 @@ export interface KnowledgeModuleConfig {
   sshKeyStore?: ISshKeyStore;
   /** Optional: wiki 拉取服务（外部 wiki 定时同步用）；未注入 → wiki 同步目标跳过。 */
   wikiImporter?: WikiImporter;
+  /**
+   * 闲时执行闸门策略；未注入 → 从 TDAI_OFFPEAK_* 解析（默认启用）。
+   * 传 null 可关闭（测试用）。
+   */
+  offPeakPolicy?: OffPeakPolicyConfig | null;
 }
 
 export interface CodeGraphInstancePool {
@@ -113,6 +121,10 @@ export interface KnowledgeModule {
   llmBindingStore: ILlmBindingStore;
   /** 定时自动同步调度器（需显式 start/stop）。 */
   autoSyncScheduler: AutoSyncScheduler;
+  /** 闲时放行调度器（deferred wiki 构建）。 */
+  deferredScheduler: DeferredScheduler;
+  /** 解析后的闲时闸门策略（挂载管理路由时透出）。 */
+  offPeakPolicy: OffPeakPolicyConfig;
   /** 定时自动同步的解析后配置（挂载 admin 路由时透出）。 */
   autoSyncConfig: AutoSyncConfig;
   /** 外部知识源用户令牌（加密存储，明文不出进程）。 */
@@ -432,6 +444,8 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     : undefined;
 
   const sharedQueue = new BuildQueue();
+  const offPeakPolicy: OffPeakPolicyConfig | null =
+    config.offPeakPolicy === null ? null : (config.offPeakPolicy ?? getOffPeakPolicy());
   const wikiService = new WikiService({
     store,
     dataRoot: dataDir,
@@ -439,6 +453,8 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     queue: sharedQueue,
     logger: { info: log.info.bind(log), warn: log.warn.bind(log), error: log.error.bind(log) },
     callbackConfig,
+    offPeakPolicy,
+    defaultSchedule: getIngestScheduleDefault(),
   });
   const cgService = new CodeGraphService({
     store,
@@ -460,10 +476,21 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
   });
 
   // Restart recovery: mark interrupted tasks as failed
+  // deferred（排队等闲时）行不会被标 failed，见 SqliteKnowledgeStore.markInterruptedAsFailed。
   const interrupted = store.markInterruptedAsFailed();
   if (interrupted > 0) {
     log.info(`marked ${interrupted} interrupted tasks as failed`);
   }
+
+  // 闲时放行调度器：DB 即队列，启动时/进入闲时窗口时把 deferred wiki 放回 BuildQueue。
+  const schedulerPolicy: OffPeakPolicyConfig =
+    offPeakPolicy ?? resolveOffPeakPolicy({ enabled: false });
+  const deferredScheduler = new DeferredScheduler({
+    wikiService,
+    policy: schedulerPolicy,
+    logger: { info: log.info.bind(log), warn: log.warn.bind(log) },
+  });
+  deferredScheduler.start();
 
   // Background restore of synced instances (non-blocking)
   void (async () => {
@@ -520,6 +547,7 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     store,
     cgService,
     config: autoSyncConfig,
+    offPeakPolicy: schedulerPolicy,
     // wiki 同步**跟随全局开关**，无 per-wiki 开关：
     // 只要 KNOWLEDGE_AUTO_SYNC_ENABLED 开启，所有「存过凭据的 wiki」
     // （= 外部来源，§4.2 用凭据行存在性判定）都会参与定时同步。
@@ -537,7 +565,8 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
 
   return {
     wikiService, cgService, wikiMgr, store, instancePool,
-    llmBindingStore, autoSyncScheduler, autoSyncConfig, credentialStore,
+    llmBindingStore, autoSyncScheduler, deferredScheduler, offPeakPolicy: schedulerPolicy,
+    autoSyncConfig, credentialStore,
     codeSourceRegistry, wikiSourceRegistry, sshKeyStore,
   };
 }

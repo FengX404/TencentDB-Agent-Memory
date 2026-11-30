@@ -69,6 +69,8 @@ export const knowledgeWiki = sqliteTable(
     // draft = 建壳未加工（仅 create 一次性出现）；code-graph 仍用 pending（create 即建图）。
     status: text("status").notNull().default("draft"),
     internalStatus: text("internal_status"),
+    /** 排队等闲时执行的预计时间（ISO）；仅 internal_status='deferred' 时有值。 */
+    deferredUntil: text("deferred_until"),
     syncError: text("sync_error"),
     pageCount: integer("page_count"),
     serviceUrl: text("service_url"),

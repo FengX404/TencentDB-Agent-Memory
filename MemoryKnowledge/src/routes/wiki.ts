@@ -78,6 +78,8 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
     // 设计 2026-09-21 §3.3：可选 on_busy，默认 'reject' 保持原并发拒绝语义；
     // 'replace' 由 Panel 复合端点专用（取消旧任务 + 排队新任务）。
     const onBusy = body.on_busy === "replace" ? "replace" : "reject";
+    // 执行时机：'offpeak'（默认，排队等闲时）| 'now'（UI「立即执行」覆盖）。
+    const schedule = body.schedule === "now" || body.schedule === "offpeak" ? body.schedule : undefined;
 
     const row = wikiService.getById(serviceId, wikiId);
     if (!row) return c.json(wrapError(404, "wiki not found"), 404);
@@ -88,18 +90,21 @@ export function createWikiRoutes(deps: WikiRouteDeps): Hono {
       return c.json(wrapError(400, "wiki has no source files, upload before ingest"), 400);
     }
 
-    const result = wikiService.ingest(serviceId, row.team_id, wikiId, requesterUserId, { onBusy });
+    const result = wikiService.ingest(serviceId, row.team_id, wikiId, requesterUserId, { onBusy, schedule });
     if (result.kind === "not_found") return c.json(wrapError(404, "wiki not found"), 404);
     if (result.kind === "busy") {
       // 并发拒绝：干净最小的 409 响应体（调用方用 code 判断，不 parse message）。
       return c.json({ code: 409, message: "busy", data: { status: result.status, step: result.step } }, 409);
     }
     // ok = 直接入队；queued = 已有在途任务，按 replace 取消旧任务后排队新任务。
+    // deferred = 高峰期排队等闲时执行（status 仍为 pending）。
     return c.json(
       wrapOk({
         wiki_id: result.row.wiki_id,
         status: result.row.status,
         queued: result.kind === "queued",
+        deferred: result.row.internal_status === "deferred",
+        deferred_until: result.row.deferred_until ?? null,
       }),
       202,
     );
