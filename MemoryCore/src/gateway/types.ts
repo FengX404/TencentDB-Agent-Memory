@@ -113,8 +113,24 @@ export interface SessionEndRequest {
   user_id?: string;
 }
 
+/**
+ * 后台 pipeline（L2/L3）在 session 结束时的状态。
+ *   - completed：当前无需等待，pipeline 可立即推进；
+ *   - deferred：闲时闸门开启且当前处于高峰，任务将在 deferred_until 之后执行；
+ *   - disabled：进程内没有 pipeline scheduler（如抽取未启用），不会再有后续加工；
+ *   - failed：flush 过程中出错。
+ */
+export type PipelineFlushState = "completed" | "deferred" | "disabled" | "failed";
+
 export interface SessionEndResponse {
+  /** 仅表示 L1 队列已 drain 且消息已持久化，不含 L2/L3。 */
   flushed: boolean;
+  /** 增量字段：后台 pipeline 的真实状态，老客户端可忽略。 */
+  pipeline?: {
+    state: PipelineFlushState;
+    /** state=deferred 时给出预计恢复执行时间（ISO）。 */
+    deferred_until?: string;
+  };
 }
 
 // ============================

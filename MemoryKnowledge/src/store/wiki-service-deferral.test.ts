@@ -20,6 +20,7 @@ function makeRow(overrides: Partial<WikiRow> = {}): WikiRow {
     status: "draft",
     internal_status: null,
     deferred_until: null,
+    queue_attempts: 0,
     sync_error: null,
     page_count: null,
     service_url: null,

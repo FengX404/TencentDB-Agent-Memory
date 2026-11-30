@@ -43,6 +43,8 @@ export interface CodeGraphRow {
   status: SyncStatus;
   internal_status: string | null;
   deferred_until: string | null;
+  /** 重启恢复次数；成功完成后归零。 */
+  queue_attempts: number;
   sync_error: string | null;
   stats_json: string | null;
   service_url: string | null;
@@ -72,6 +74,7 @@ export interface CodeGraphStatusPatch {
   status?: SyncStatus;
   internal_status?: string | null;
   deferred_until?: string | null;
+  queue_attempts?: number;
   sync_error?: string | null;
   commit_hash?: string | null;
   last_sync_at?: string | null;
@@ -104,6 +107,8 @@ export interface WikiRow {
   internal_status: string | null;
   /** 排队等闲时的预计执行时间（ISO）；非 deferred 时为 null。 */
   deferred_until: string | null;
+  /** 重启恢复次数；成功完成后归零。 */
+  queue_attempts: number;
   sync_error: string | null;
   page_count: number | null;
   service_url: string | null;
@@ -133,6 +138,7 @@ export interface WikiStatusPatch {
   status?: WikiStatus;
   internal_status?: string | null;
   deferred_until?: string | null;
+  queue_attempts?: number;
   sync_error?: string | null;
   page_count?: number | null;
   last_sync_at?: string | null;
@@ -190,7 +196,7 @@ export interface CountOpts {
   syncStatus?: WikiStatus;
 }
 
-/** Restart-recovery projection — carries service_id so dirs can be rebuilt per-tenant. */
+/** 重启恢复投影 — 携带 service_id，便于按租户重建目录。 */
 export interface SyncedCodeGraphRef {
   code_graph_id: string;
   service_id: string;
@@ -201,6 +207,24 @@ export interface SyncedWikiRef {
   wiki_id: string;
   service_id: string;
   team_id: string;
+}
+
+/** 重启恢复参数。 */
+export interface RecoverInterruptedOptions {
+  /** 最大恢复次数（含本次）；达到上限的行置 failed，避免崩溃循环。 */
+  maxAttempts: number;
+  /** 恢复后的 deferred_until（ISO）；null = 由调度器立即放行。 */
+  deferredUntil?: string | null;
+  /** 写入 failed 行的 sync_error 前缀。 */
+  reason?: string;
+}
+
+/** 重启恢复结果（code-graph + wiki 合计）。 */
+export interface RecoverInterruptedResult {
+  /** 转回 deferred、等待调度器放行的行数。 */
+  requeued: number;
+  /** 因达到恢复上限而置 failed 的行数。 */
+  failed: number;
 }
 
 // ───────────────────────── Store interface ─────────────────────────
@@ -244,8 +268,12 @@ export interface IKnowledgeStore {
   listCodeGraphAudit(serviceId: string, codeGraphId: string, limit?: number, offset?: number): AuditLogRow[];
 
   // ── Restart recovery ──
-  /** Sweep all non-terminal (pending/processing) assets to failed, across all tenants. */
-  markInterruptedAsFailed(reason?: string): number;
+  /**
+   * 重启恢复：把重启前处于 queued/processing 的行转回 deferred（等待闲时放行），
+   * 而不是直接标 failed —— 这些任务已持久化，应当继续执行。
+   * 已显式 deferred 的行保持不动；恢复次数达到 maxAttempts 的行置 failed。
+   */
+  recoverInterruptedTasks(opts: RecoverInterruptedOptions): RecoverInterruptedResult;
   /** All ready code-graphs (with service_id) so module.ts can rebuild per-tenant dirs. */
   listSyncedCodeGraphs(): SyncedCodeGraphRef[];
   listSyncedWikis(): SyncedWikiRef[];

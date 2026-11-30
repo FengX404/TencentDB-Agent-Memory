@@ -189,6 +189,9 @@ export function migrate(_db: Db, raw: Database.Database): void {
   addColumnIfMissing(raw, "knowledge_wiki", "summary", "TEXT");
   addColumnIfMissing(raw, "knowledge_wiki", "deferred_until", "TEXT");
   addColumnIfMissing(raw, "knowledge_code_graph", "deferred_until", "TEXT");
+  // 重启恢复计数：queued/processing 行重启后转 deferred 时 +1，达到上限置 failed。
+  addColumnIfMissing(raw, "knowledge_wiki", "queue_attempts", "INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing(raw, "knowledge_code_graph", "queue_attempts", "INTEGER NOT NULL DEFAULT 0");
   // service_id on audit tables is nullable → safe to add to existing dev DBs.
   addColumnIfMissing(raw, "knowledge_wiki_audit", "service_id", "TEXT");
   addColumnIfMissing(raw, "knowledge_code_graph_audit", "service_id", "TEXT");

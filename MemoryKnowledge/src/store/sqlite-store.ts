@@ -42,6 +42,8 @@ import type {
   CountOpts,
   SyncedCodeGraphRef,
   SyncedWikiRef,
+  RecoverInterruptedOptions,
+  RecoverInterruptedResult,
 } from "./types.js";
 
 const ID_RETRY = 5;
@@ -224,6 +226,7 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
     if (patch.status !== undefined) set.status = patch.status;
     if (patch.internal_status !== undefined) set.internalStatus = patch.internal_status;
     if (patch.deferred_until !== undefined) set.deferredUntil = patch.deferred_until;
+    if (patch.queue_attempts !== undefined) set.queueAttempts = patch.queue_attempts;
     if (patch.sync_error !== undefined) set.syncError = patch.sync_error;
     if (patch.commit_hash !== undefined) set.commitHash = patch.commit_hash;
     if (patch.stats_json !== undefined) set.statsJson = patch.stats_json;
@@ -417,6 +420,7 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
     if (patch.status !== undefined) set.status = patch.status;
     if (patch.internal_status !== undefined) set.internalStatus = patch.internal_status;
     if (patch.deferred_until !== undefined) set.deferredUntil = patch.deferred_until;
+    if (patch.queue_attempts !== undefined) set.queueAttempts = patch.queue_attempts;
     if (patch.sync_error !== undefined) set.syncError = patch.sync_error;
     if (patch.page_count !== undefined) set.pageCount = patch.page_count;
     if (patch.last_sync_at !== undefined) set.lastSyncAt = patch.last_sync_at;
@@ -559,30 +563,82 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
   // ═══════════════════════ Restart Recovery ═══════════════════════
 
   /**
-   * Sweep all non-terminal (pending/processing) assets to failed, across all tenants.
-   * After restart, in-memory SerialQueue tasks are lost; this makes them visible to control plane.
-   * @returns total affected rows (code + wiki combined).
+   * 重启恢复：把重启前处于 queued/processing 的行转回 deferred，等待闲时放行。
+   *
+   * 为什么不再「一律标 failed」：deferred 是持久态，而 queued/processing 同样已落库；
+   * 进程重启只是丢掉了内存里的 BuildQueue，任务本身没有失败。直接标 failed 会让
+   * 「高峰期入队 → 重启」的整理任务永久丢失。
+   *
+   * 恢复次数（queue_attempts）+1；达到 maxAttempts 后置 failed，避免某个任务
+   * 反复导致进程崩溃时无限重启循环。
    */
-  markInterruptedAsFailed(reason = "interrupted by restart"): number {
+  recoverInterruptedTasks(opts: RecoverInterruptedOptions): RecoverInterruptedResult {
+    const maxAttempts = Math.max(1, Math.floor(opts.maxAttempts));
+    const reason = opts.reason ?? "interrupted by restart";
+    const deferredUntil = opts.deferredUntil ?? null;
     const ts = nowIso();
-    const a = this.db
+
+    // 只处理「在途」行；显式 deferred% 是持久排队态，保持不动。
+    const cgFailed = this.db
       .update(knowledgeCodeGraph)
-      .set({ status: "failed", syncError: reason, updatedAt: ts })
-      // deferred*（排队等闲时）是持久态而非在途任务，重启后继续由调度器放行。
+      .set({
+        status: "failed",
+        internalStatus: null,
+        syncError: `${reason} (max attempts reached)`,
+        updatedAt: ts,
+      })
       .where(
-        sql`status IN ('pending','processing') AND (internal_status IS NULL OR internal_status NOT LIKE 'deferred%')`,
+        sql`status IN ('pending','processing') AND (internal_status IS NULL OR internal_status NOT LIKE 'deferred%') AND queue_attempts >= ${maxAttempts}`,
       )
       .run();
-    const b = this.db
+
+    const wikiFailed = this.db
       .update(knowledgeWiki)
-      .set({ status: "failed", syncError: reason, updatedAt: ts })
-      // deferred（排队等闲时）是持久态而非在途任务：不能随重启标 failed，
-      // 否则排队任务会丢。由 DeferredScheduler 启动后继续调度。
+      .set({
+        status: "failed",
+        internalStatus: null,
+        syncError: `${reason} (max attempts reached)`,
+        updatedAt: ts,
+      })
       .where(
-        sql`status IN ('pending','processing') AND (internal_status IS NULL OR internal_status <> 'deferred')`,
+        sql`status IN ('pending','processing') AND (internal_status IS NULL OR internal_status NOT LIKE 'deferred%') AND queue_attempts >= ${maxAttempts}`,
       )
       .run();
-    return a.changes + b.changes;
+
+    const cgRequeued = this.db
+      .update(knowledgeCodeGraph)
+      .set({
+        status: "pending",
+        internalStatus: "deferred",
+        deferredUntil,
+        syncError: null,
+        queueAttempts: sql`${knowledgeCodeGraph.queueAttempts} + 1`,
+        updatedAt: ts,
+      })
+      .where(
+        sql`status IN ('pending','processing') AND (internal_status IS NULL OR internal_status NOT LIKE 'deferred%') AND queue_attempts < ${maxAttempts}`,
+      )
+      .run();
+
+    const wikiRequeued = this.db
+      .update(knowledgeWiki)
+      .set({
+        status: "pending",
+        internalStatus: "deferred",
+        deferredUntil,
+        syncError: null,
+        queueAttempts: sql`${knowledgeWiki.queueAttempts} + 1`,
+        updatedAt: ts,
+      })
+      .where(
+        sql`status IN ('pending','processing') AND (internal_status IS NULL OR internal_status NOT LIKE 'deferred%') AND queue_attempts < ${maxAttempts}`,
+      )
+      .run();
+
+    return {
+      requeued: cgRequeued.changes + wikiRequeued.changes,
+      failed: cgFailed.changes + wikiFailed.changes,
+    };
   }
 
   /** 排队等闲时执行的 wiki（status=pending 且 internal_status='deferred'）。 */
@@ -654,6 +710,7 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
       status: r.status as SyncStatus,
       internal_status: r.internalStatus,
       deferred_until: r.deferredUntil ?? null,
+      queue_attempts: r.queueAttempts ?? 0,
       sync_error: r.syncError,
       stats_json: r.statsJson,
       service_url: r.serviceUrl ?? null,
@@ -682,6 +739,7 @@ export class SqliteKnowledgeStore implements IKnowledgeStore {
       status: r.status as SyncStatus,
       internal_status: r.internalStatus,
       deferred_until: r.deferredUntil ?? null,
+      queue_attempts: r.queueAttempts ?? 0,
       sync_error: r.syncError,
       page_count: r.pageCount,
       service_url: r.serviceUrl ?? null,

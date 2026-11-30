@@ -26,9 +26,9 @@ import { indexProject, openIndex, syncIndex, getStats, closeIndex, type CodeGrap
 import { SourceFetcherRegistry } from "./source-fetcher/index.js";
 import { createLogger } from "./logger.js";
 import type { LlmConfig } from "./config.js";
-import { getGlobalLlmConcurrency, getOffPeakPolicy, getIngestScheduleDefault } from "./config.js";
+import { getGlobalLlmConcurrency, getOffPeakPolicy, getIngestScheduleDefault, getQueueMaxAttempts } from "./config.js";
 import type { OffPeakPolicyConfig } from "./utils/offpeak-policy.js";
-import { resolveOffPeakPolicy } from "./utils/offpeak-policy.js";
+import { msUntilOffPeak, resolveOffPeakPolicy } from "./utils/offpeak-policy.js";
 import { DeferredScheduler } from "./store/deferred-scheduler.js";
 import { buildProgressFn } from "./callback.js";
 import {
@@ -477,16 +477,25 @@ export function createKnowledgeModule(config: KnowledgeModuleConfig): KnowledgeM
     defaultSchedule: getIngestScheduleDefault(),
   });
 
-  // Restart recovery: mark interrupted tasks as failed
-  // deferred（排队等闲时）行不会被标 failed，见 SqliteKnowledgeStore.markInterruptedAsFailed。
-  const interrupted = store.markInterruptedAsFailed();
-  if (interrupted > 0) {
-    log.info(`marked ${interrupted} interrupted tasks as failed`);
-  }
-
   // 闲时放行调度器：DB 即队列，启动时/进入闲时窗口时把 deferred wiki 放回 BuildQueue。
   const schedulerPolicy: OffPeakPolicyConfig =
     offPeakPolicy ?? resolveOffPeakPolicy({ enabled: false });
+
+  // 重启恢复：queued/processing 是已持久化的在途任务，重启只丢了进程内 BuildQueue，
+  // 因此转回 deferred 等待闲时放行，而不是直接标 failed（deferred 行本身不动）。
+  // 恢复次数达到上限的任务置 failed，避免「重启→恢复→再崩溃」死循环。
+  const recovery = store.recoverInterruptedTasks({
+    maxAttempts: getQueueMaxAttempts(),
+    deferredUntil: schedulerPolicy.enabled
+      ? new Date(Date.now() + msUntilOffPeak(schedulerPolicy)).toISOString()
+      : null,
+  });
+  if (recovery.requeued > 0 || recovery.failed > 0) {
+    log.info(
+      `restart recovery: requeued ${recovery.requeued} interrupted task(s), ${recovery.failed} exceeded max attempts`,
+    );
+  }
+
   const deferredScheduler = new DeferredScheduler({
     wikiService,
     codeGraphService: cgService,

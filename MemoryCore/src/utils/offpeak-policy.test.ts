@@ -94,6 +94,23 @@ describe("offpeak-policy", () => {
     expect(normalized.peakWindows.timeRanges).toEqual([{ start: "14:00", end: "18:00" }]);
   });
 
+  it("显式空数组表示没有高峰窗口，不回退默认值", () => {
+    const noWeekdays = resolveOffPeakPolicy({
+      peakWindows: { weekdays: [], timeRanges: [{ start: "09:00", end: "18:00" }] },
+    });
+    expect(isPeakTime(noWeekdays, bj("2026-11-25T10:00:00"))).toBe(false);
+
+    const noRanges = resolveOffPeakPolicy({
+      peakWindows: { weekdays: ["mon", "tue", "wed", "thu", "fri"], timeRanges: [] },
+    });
+    expect(isPeakTime(noRanges, bj("2026-11-25T10:00:00"))).toBe(false);
+
+    const empty = resolveOffPeakPolicy({ peakWindows: { weekdays: [], timeRanges: [] } });
+    expect(empty.peakWindows).toEqual({ weekdays: [], timeRanges: [] });
+    expect(isOffPeak(empty, bj("2026-11-25T10:00:00"))).toBe(true);
+    expect(msUntilOffPeak(empty, bj("2026-11-25T10:00:00"))).toBe(0);
+  });
+
   it("describeOffPeakPolicy 输出可读摘要", () => {
     expect(describeOffPeakPolicy(policy)).toContain("Asia/Shanghai");
     expect(describeOffPeakPolicy(policy)).toContain("09:00-12:00,14:00-18:00");

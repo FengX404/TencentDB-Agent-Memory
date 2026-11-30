@@ -24,6 +24,7 @@ function makeRow(overrides: Partial<CodeGraphRow> = {}): CodeGraphRow {
     status: "ready",
     internal_status: null,
     deferred_until: null,
+    queue_attempts: 0,
     sync_error: null,
     stats_json: null,
     service_url: null,

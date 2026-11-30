@@ -76,6 +76,11 @@ import type {
   GatewayErrorResponse,
 } from "./types.js";
 import type { Logger } from "../core/types.js";
+import {
+  isPeakTime,
+  msUntilOffPeak,
+  type OffPeakPolicyConfig as OffPeakPolicy,
+} from "../utils/offpeak-policy.js";
 import { InstanceConfigProvider } from "../core/instance-config-provider.js";
 import type { VdbConfig, MongoConfig } from "../core/instance-config-provider.js";
 import { wrapWithTrace } from "../core/report/trace-middleware.js";
@@ -1709,10 +1714,29 @@ export class TdaiGateway {
       return;
     }
 
-    await this.core.handleSessionEnd(body.session_key);
+    const result = await this.core.handleSessionEnd(body.session_key);
 
-    const response: SessionEndResponse = { flushed: true };
+    const response: SessionEndResponse = {
+      flushed: result.flushed,
+      // L1 未 flush（无 scheduler）时 pipeline 直接标 disabled；否则按闲时闸门
+      // 给出 completed / deferred —— 高峰期不再让调用方误以为 L2/L3 已完成。
+      pipeline: result.flushed ? this.resolvePipelineFlushState() : { state: "disabled" },
+    };
     sendJson(res, 200, response);
+  }
+
+  /** session/end 时后台 pipeline 的真实状态（增量契约，老客户端忽略即可）。 */
+  private resolvePipelineFlushState(): NonNullable<SessionEndResponse["pipeline"]> {
+    // GatewayConfig 的 OffPeakPolicyConfig 与 utils 中结构一致，仅 weekdays 类型更宽。
+    const policy = this.config.offPeakPolicy as unknown as OffPeakPolicy;
+    if (!policy.enabled) return { state: "completed" };
+
+    const now = new Date();
+    if (!isPeakTime(policy, now)) return { state: "completed" };
+    return {
+      state: "deferred",
+      deferred_until: new Date(now.getTime() + msUntilOffPeak(policy, now)).toISOString(),
+    };
   }
 
   private async handleSeed(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {

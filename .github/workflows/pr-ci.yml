@@ -138,6 +138,24 @@ jobs:
             echo "✅ Size OK"
           fi
 
+  # ── 8. Off-peak policy single-source guard ─────────────────
+  # MemoryCore / MemoryKnowledge 各有一份 offpeak-policy.ts，当前要求逐字节一致。
+  # 任何一侧单独修改都会让闸门语义分叉，CI 必须拦住。
+  offpeak-policy-sync:
+    name: Offpeak Policy Sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure both copies are identical
+        working-directory: .
+        run: |
+          if ! diff -u MemoryKnowledge/src/utils/offpeak-policy.ts MemoryCore/src/utils/offpeak-policy.ts; then
+            echo "❌ offpeak-policy.ts 两份副本不一致：请同步修改 MemoryCore 与 MemoryKnowledge"
+            exit 1
+          fi
+          echo "✅ offpeak-policy.ts copies are identical"
+
   # ── 7. Skill queue isolation guard ─────────────────────────
   # 强约束：禁止 PR 触碰记忆模块红线文件（state/pipeline-worker/integrations/redis），
   # 禁止 src/core/skill/** 新增直接 fs import。详见

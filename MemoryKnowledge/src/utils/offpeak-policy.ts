@@ -156,34 +156,51 @@ export function msUntilOffPeak(policy: OffPeakPolicyConfig, date: Date = new Dat
   return 60 * 60 * 1000;
 }
 
+/**
+ * resolveOffPeakPolicy 的宽松输入：
+ *   - 字段可省略（用默认值）；
+ *   - weekdays / timeRanges 接受更宽的 string 形态，便于从 yaml/env 透传后再校验；
+ *   - 显式空数组表示「没有高峰窗口」，与字段缺省（用默认值）区分。
+ */
+export interface OffPeakPolicyInput {
+  enabled?: boolean;
+  timezone?: string;
+  peakWindows?: {
+    weekdays?: readonly string[];
+    timeRanges?: ReadonlyArray<{ start?: string; end?: string }>;
+  } | null;
+}
+
 /** 对原始配置做规范化与校验，返回可直接使用的策略对象。 */
-export function resolveOffPeakPolicy(raw?: Partial<OffPeakPolicyConfig> | null): OffPeakPolicyConfig {
+export function resolveOffPeakPolicy(raw?: OffPeakPolicyInput | null): OffPeakPolicyConfig {
   if (!raw) return { ...DEFAULT_OFFPEAK_POLICY };
 
   const timezone = typeof raw.timezone === "string" && raw.timezone.trim()
     ? raw.timezone.trim()
     : DEFAULT_OFFPEAK_POLICY.timezone;
 
-  const rawWindows = raw.peakWindows ?? DEFAULT_PEAK_WINDOWS;
-  const weekdays = Array.isArray(rawWindows.weekdays) && rawWindows.weekdays.length
-    ? rawWindows.weekdays.filter((d): d is OffPeakWeekday => ALL_WEEKDAYS.includes(d))
+  // 区分「未配置」与「显式配置为空数组」：
+  //   - 字段缺失（undefined）→ 用默认窗口；
+  //   - 显式 [] → 语义是「没有高峰窗口」，不是回退默认值。
+  // 这条语义让部署方可以用空数组彻底关闭峰谷判断（例如本地推理无峰谷定价）。
+  const rawWindows = raw.peakWindows;
+  const weekdays = Array.isArray(rawWindows?.weekdays)
+    ? rawWindows.weekdays.filter((d): d is OffPeakWeekday => ALL_WEEKDAYS.includes(d as OffPeakWeekday))
     : [...DEFAULT_PEAK_WINDOWS.weekdays];
 
-  const timeRanges = Array.isArray(rawWindows.timeRanges)
-    ? rawWindows.timeRanges.filter(
-        (r): r is OffPeakTimeRange =>
-          !!r && typeof r.start === "string" && typeof r.end === "string" &&
-          parseTime(r.start) !== null && parseTime(r.end) !== null,
+  const timeRanges = Array.isArray(rawWindows?.timeRanges)
+    ? rawWindows.timeRanges.flatMap((r): OffPeakTimeRange[] =>
+        r && typeof r.start === "string" && typeof r.end === "string" &&
+        parseTime(r.start) !== null && parseTime(r.end) !== null
+          ? [{ start: r.start, end: r.end }]
+          : [],
       )
-    : [];
+    : DEFAULT_PEAK_WINDOWS.timeRanges.map((r) => ({ ...r }));
 
   return {
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : DEFAULT_OFFPEAK_POLICY.enabled,
     timezone,
-    peakWindows: {
-      weekdays: weekdays.length ? weekdays : [...DEFAULT_PEAK_WINDOWS.weekdays],
-      timeRanges: timeRanges.length ? timeRanges : DEFAULT_PEAK_WINDOWS.timeRanges.map((r) => ({ ...r })),
-    },
+    peakWindows: { weekdays, timeRanges },
   };
 }
 

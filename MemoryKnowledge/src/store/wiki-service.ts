@@ -417,6 +417,7 @@ export class WikiService {
       internal_status: deferred ? "deferred" : null,
       deferred_until: deferred ? this.nextOffPeakIso() : null,
       sync_error: null,
+      queue_attempts: 0,
       version: nextVersion,
     });
     this.audit(
@@ -1469,6 +1470,7 @@ export class WikiService {
         status: "ready",
         internal_status: null,
         sync_error: null,
+        queue_attempts: 0,
         page_count: result?.pageCount ?? null,
         last_sync_at: new Date().toISOString(),
       });

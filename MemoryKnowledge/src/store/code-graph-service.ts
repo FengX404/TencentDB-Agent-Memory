@@ -327,6 +327,7 @@ export class CodeGraphService {
       internal_status: deferred ? (fromLocalDir ? "deferred-local" : "deferred") : null,
       deferred_until: deferred ? this.nextOffPeakIso() : null,
       sync_error: null,
+      queue_attempts: 0,
       version: nextVersion,
     });
     this.audit(
@@ -377,6 +378,7 @@ export class CodeGraphService {
       internal_status: deferred ? "deferred-local" : null,
       deferred_until: deferred ? this.nextOffPeakIso() : null,
       sync_error: null,
+      queue_attempts: 0,
       version: nextVersion,
     });
     this.audit(
@@ -585,6 +587,7 @@ export class CodeGraphService {
         status: "ready",
         internal_status: null,
         sync_error: null,
+        queue_attempts: 0,
         commit_hash: result.commitHash ?? null,
         stats_json: result.stats ? JSON.stringify(result.stats) : null,
         last_sync_at: new Date().toISOString(),

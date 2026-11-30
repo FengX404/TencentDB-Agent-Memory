@@ -848,9 +848,11 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
       : bool(offPeakRaw, "enabled"),
     timezone: env("TDAI_OFFPEAK_TIMEZONE") ?? str(offPeakRaw, "timezone"),
     peakWindows: {
+      // 未在 yaml 显式声明 → undefined（沿用默认高峰窗口）；
+      // 显式 [] → 「没有高峰窗口」（resolveOffPeakPolicy 的新语义）。
       weekdays: Array.isArray(peakWindowsRaw.weekdays)
         ? peakWindowsRaw.weekdays.filter((d): d is string => typeof d === "string")
-        : [],
+        : undefined,
       timeRanges: Array.isArray(peakWindowsRaw.timeRanges)
         ? peakWindowsRaw.timeRanges.flatMap((r): Array<{ start: string; end: string }> => {
             if (!r || typeof r !== "object") return [];
@@ -859,7 +861,7 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
               ? [{ start: range.start, end: range.end }]
               : [];
           })
-        : [],
+        : undefined,
     },
   });
 

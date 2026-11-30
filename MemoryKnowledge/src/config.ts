@@ -270,6 +270,18 @@ export function getOffPeakPolicy(env: NodeJS.ProcessEnv = process.env): OffPeakP
   });
 }
 
+/**
+ * 重启后单任务的最大恢复次数。
+ * KNOWLEDGE_QUEUE_MAX_ATTEMPTS，默认 3，最小 1。
+ *
+ * 达到上限的任务会被置 failed（sync_error 带 "max attempts reached"），
+ * 避免某个任务反复造成进程崩溃时陷入「重启 → 恢复 → 再崩溃」的死循环。
+ */
+export function getQueueMaxAttempts(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = parseInt(env.KNOWLEDGE_QUEUE_MAX_ATTEMPTS ?? "", 10);
+  return Number.isNaN(raw) ? 3 : Math.max(1, raw);
+}
+
 /** 手动 ingest 的执行时机。 */
 export type IngestSchedule = "now" | "offpeak";
 

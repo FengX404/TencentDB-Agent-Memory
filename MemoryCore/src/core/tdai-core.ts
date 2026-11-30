@@ -517,11 +517,14 @@ export class TdaiCore {
    *                    don't have to pre-check whether the session was
    *                    already evicted or never produced a capture.
    */
-  async handleSessionEnd(sessionKey: string): Promise<void> {
-    if (!sessionKey) return;
+  async handleSessionEnd(sessionKey: string): Promise<{ flushed: boolean }> {
+    if (!sessionKey) return { flushed: false };
     await this.storeReady?.catch(() => {});
-    if (!this.scheduler) return;
+    // 无 scheduler（抽取未启用）时没有可 flush 的 L1/L2，如实返回 false，
+    // 由上层把 pipeline 标为 disabled，避免客户端误以为全部完成。
+    if (!this.scheduler) return { flushed: false };
     await this.scheduler.flushSession(sessionKey);
+    return { flushed: true };
   }
 
   // ============================

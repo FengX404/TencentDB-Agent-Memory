@@ -34,6 +34,8 @@ export const knowledgeCodeGraph = sqliteTable(
     internalStatus: text("internal_status"),
     /** 排队等闲时执行的预计时间（ISO）；仅 internal_status 为 deferred* 时有值。 */
     deferredUntil: text("deferred_until"),
+    /** 重启恢复次数；达到上限后置 failed，避免无限重启循环。 */
+    queueAttempts: integer("queue_attempts").notNull().default(0),
     syncError: text("sync_error"),
     statsJson: text("stats_json"),
     serviceUrl: text("service_url"),
@@ -73,6 +75,8 @@ export const knowledgeWiki = sqliteTable(
     internalStatus: text("internal_status"),
     /** 排队等闲时执行的预计时间（ISO）；仅 internal_status='deferred' 时有值。 */
     deferredUntil: text("deferred_until"),
+    /** 重启恢复次数；达到上限后置 failed，避免无限重启循环。 */
+    queueAttempts: integer("queue_attempts").notNull().default(0),
     syncError: text("sync_error"),
     pageCount: integer("page_count"),
     serviceUrl: text("service_url"),
