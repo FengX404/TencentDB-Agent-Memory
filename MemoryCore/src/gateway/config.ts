@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
 import { getEnv } from "../utils/env.js";
+import { resolveOffPeakPolicy } from "../utils/offpeak-policy.js";
 import { parseConfig as parseMemoryConfig } from "../config.js";
 import type { MemoryTdaiConfig } from "../config.js";
 import type { StandaloneLLMConfig } from "../adapters/standalone/llm-runner.js";
@@ -99,6 +100,22 @@ export interface ScannerConfig {
   instancesSharkUrl?: string;
   intervalMs: number;
   nodeId?: string;
+}
+
+/**
+ * 闲时执行闸门：把后台整理任务推迟到 LLM 供应商的闲时时段。
+ *
+ * yaml: offPeakPolicy.{enabled,timezone,peakWindows.weekdays,peakWindows.timeRanges}
+ * env:  TDAI_OFFPEAK_ENABLED (on/off)，其余字段建议走 yaml。
+ * 默认开启，高峰窗口为北京时间工作日 09:00-12:00 / 14:00-18:00。
+ */
+export interface OffPeakPolicyConfig {
+  enabled: boolean;
+  timezone: string;
+  peakWindows: {
+    weekdays: string[];
+    timeRanges: Array<{ start: string; end: string }>;
+  };
 }
 
 export interface WorkerConfig {
@@ -375,6 +392,8 @@ export interface GatewayConfig {
   shark: SharkConfig;
   scanner: ScannerConfig;
   worker: WorkerConfig;
+  /** 闲时执行闸门（后台整理任务仅在闲时消费）。 */
+  offPeakPolicy: OffPeakPolicyConfig;
   cos: CosExtraConfig;
   /** 可观测性配置 (yaml: observability, env: KAFKA_METRIC_*) */
   observability: ObservabilityConfig;
@@ -819,6 +838,31 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
     maxParkedTasks: envInt("WORKER_MAX_PARKED_TASKS") ?? num(workerConfig, "maxParkedTasks"),
   };
 
+  // Off-peak execution gate (默认开启；env TDAI_OFFPEAK_ENABLED 可整体关闭)
+  const offPeakRaw = obj(fileConfig, "offPeakPolicy");
+  const offPeakEnabledEnv = env("TDAI_OFFPEAK_ENABLED");
+  const peakWindowsRaw = obj(offPeakRaw, "peakWindows");
+  const offPeakPolicy = resolveOffPeakPolicy({
+    enabled: offPeakEnabledEnv
+      ? offPeakEnabledEnv.toLowerCase() !== "off" && offPeakEnabledEnv !== "0" && offPeakEnabledEnv !== "false"
+      : bool(offPeakRaw, "enabled"),
+    timezone: env("TDAI_OFFPEAK_TIMEZONE") ?? str(offPeakRaw, "timezone"),
+    peakWindows: {
+      weekdays: Array.isArray(peakWindowsRaw.weekdays)
+        ? peakWindowsRaw.weekdays.filter((d): d is string => typeof d === "string")
+        : [],
+      timeRanges: Array.isArray(peakWindowsRaw.timeRanges)
+        ? peakWindowsRaw.timeRanges.flatMap((r): Array<{ start: string; end: string }> => {
+            if (!r || typeof r !== "object") return [];
+            const range = r as Record<string, unknown>;
+            return typeof range.start === "string" && typeof range.end === "string"
+              ? [{ start: range.start, end: range.end }]
+              : [];
+          })
+        : [],
+    },
+  });
+
   // COS extra config
   const cosConfig = obj(fileConfig, "cos");
   const cos: CosExtraConfig = {
@@ -1028,6 +1072,7 @@ export function loadGatewayConfig(overrides?: GatewayConfigOverrides): GatewayCo
     shark,
     scanner,
     worker,
+    offPeakPolicy,
     cos,
     observability,
     analytics: { clickhouse: analyticsClickhouse },

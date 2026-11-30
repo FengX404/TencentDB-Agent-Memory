@@ -19,6 +19,7 @@
 
 import type { IStateBackend, TaskPayload, TimerEntry } from "../core/state/types.js";
 import { parsePipelineTimerMember } from "../core/state/timer-member.js";
+import { isOffPeak, resolveOffPeakPolicy, type OffPeakPolicyConfig } from "../utils/offpeak-policy.js";
 
 interface Logger {
   debug?: (message: string) => void;
@@ -40,6 +41,11 @@ export interface TimerScannerConfig {
   leaderLockKey?: string;
   leaderLockTtlMs?: number;
   leaderRenewIntervalMs?: number;
+  /**
+   * 闲时执行闸门。非闲时不 claim timer，让任务留在 ZSET 中延迟到闲时执行。
+   * 不传则默认启用（北京时间工作日 09-12 / 14-18 为高峰）。
+   */
+  offPeakPolicy?: OffPeakPolicyConfig | null;
 }
 
 const TAG = "[timer-scanner]";
@@ -55,6 +61,7 @@ export class TimerScanner {
     claimBatchSize: number;
     nodeId: string;
   };
+  private offPeakPolicy: OffPeakPolicyConfig;
   private logger: Logger;
 
   private scanTimer: ReturnType<typeof setInterval> | null = null;
@@ -68,6 +75,7 @@ export class TimerScanner {
     lastScanMs: 0,
     lastScanAt: 0,
     isLeader: true, // Always true in Scheme D (all pods are "leaders")
+    offPeakSkippedScans: 0,
   };
 
   constructor(backend: IStateBackend, config: TimerScannerConfig, logger?: Logger) {
@@ -78,6 +86,10 @@ export class TimerScanner {
       claimBatchSize: config.claimBatchSize ?? 1000,
       nodeId: config.nodeId ?? `scanner-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
     };
+    // null 传入表示显式关闭闸门；undefined 走默认开启。
+    this.offPeakPolicy = config.offPeakPolicy === null
+      ? { enabled: false, timezone: "UTC", peakWindows: { weekdays: [], timeRanges: [] } }
+      : resolveOffPeakPolicy(config.offPeakPolicy);
   }
 
   // ============================
@@ -86,7 +98,10 @@ export class TimerScanner {
 
   async start(): Promise<void> {
     if (this.destroyed) return;
-    this.logger.info(`${TAG} Starting (nodeId=${this.config.nodeId}, interval=${this.config.scanIntervalMs}ms, shards=${this.getShardCount()})`);
+    this.logger.info(
+      `${TAG} Starting (nodeId=${this.config.nodeId}, interval=${this.config.scanIntervalMs}ms, ` +
+      `shards=${this.getShardCount()}, offPeakGate=${this.offPeakPolicy.enabled ? "on" : "off"})`,
+    );
     this.startScanLoop();
     this.logger.info(`${TAG} Started (leaderless mode, all pods scan)`);
   }
@@ -133,6 +148,13 @@ export class TimerScanner {
 
   private async scan(): Promise<void> {
     if (this.destroyed) return;
+
+    // 闲时闸门：高峰期不 claim 任何到期 timer。timer 仍留在 ZSET 中，
+    // score(fireAtMs) 已过期，闲时恢复扫描后会被立即 claim，不丢任务、只是迟到。
+    if (!isOffPeak(this.offPeakPolicy)) {
+      this.metrics.offPeakSkippedScans++;
+      return;
+    }
 
     const startMs = Date.now();
     try {
@@ -263,9 +285,15 @@ export async function startTimerScanner(): Promise<TimerScanner> {
     },
   });
 
+  const offPeakEnv = process.env.TDAI_OFFPEAK_ENABLED;
   const scanner = new TimerScanner(backend, {
     scanIntervalMs: parseInt(process.env.SCANNER_INTERVAL_MS || "2000", 10),
     nodeId: process.env.SCANNER_NODE_ID,
+    offPeakPolicy: offPeakEnv === "off" || offPeakEnv === "0" || offPeakEnv === "false"
+      ? null
+      : process.env.TDAI_OFFPEAK_TIMEZONE
+        ? resolveOffPeakPolicy({ timezone: process.env.TDAI_OFFPEAK_TIMEZONE })
+        : undefined,
   });
 
   const shutdown = async () => {

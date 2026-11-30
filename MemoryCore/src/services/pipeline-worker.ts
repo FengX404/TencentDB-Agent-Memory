@@ -18,6 +18,7 @@ import type { IStateBackend, TaskPayload } from "../core/state/types.js";
 import { buildPipelineTimerMember } from "../core/state/timer-member.js";
 import { serializeTraceContext } from "../core/report/trace-propagation.js";
 import { obsLogger } from "../core/report/obs-logger.js";
+import { isOffPeak, msUntilOffPeak, resolveOffPeakPolicy, type OffPeakPolicyConfig } from "../utils/offpeak-policy.js";
 
 // ============================
 // Types
@@ -115,6 +116,12 @@ export interface PipelineWorkerConfig {
    * pipeline 一个 consumer。未注入时行为不变。processTask 入口 acquire、finally release。
    */
   permitPool?: import("./worker-permit-pool.js").WorkerPermitPool;
+
+  /**
+   * 闲时执行闸门。高峰期暂停任务消费/回收/重试，任务留在队列中不丢。
+   * 不传则默认启用；传 null 显式关闭。
+   */
+  offPeakPolicy?: OffPeakPolicyConfig | null;
 }
 
 export interface DeadLetterEntry {
@@ -154,6 +161,7 @@ export class PipelineWorker {
     permitPool?: PipelineWorkerConfig["permitPool"];
   };
   private logger: Logger;
+  private offPeakPolicy: OffPeakPolicyConfig;
 
   private running = false;
   private destroyed = false;
@@ -222,12 +230,19 @@ export class PipelineWorker {
     taskOwnershipLost: 0,
     /** Number of parked/active claim heartbeat calls that failed or lost ownership. */
     claimRefreshFailed: 0,
+    /** 高峰期被闸门推迟的 consumer 轮次 */
+    offPeakSkippedPolls: 0,
+    /** 高峰期被闸门推迟的 recovery/retry 轮次 */
+    offPeakSkippedRecoveries: 0,
   };
 
   constructor(backend: IStateBackend, executor: TaskExecutor, config?: PipelineWorkerConfig, logger?: Logger) {
     this.backend = backend;
     this.executor = executor;
     this.logger = logger ?? { info: console.log, warn: console.warn, error: console.error };
+    this.offPeakPolicy = config?.offPeakPolicy === null
+      ? { enabled: false, timezone: "UTC", peakWindows: { weekdays: [], timeRanges: [] } }
+      : resolveOffPeakPolicy(config?.offPeakPolicy);
 
     const concurrency = config?.concurrency ?? 60;
     const lockTtlMs = config?.lockTtlMs ?? 600000;
@@ -416,6 +431,13 @@ export class PipelineWorker {
 
   private async consumeLoop(): Promise<void> {
     while (this.running && !this.destroyed) {
+      // 闲时闸门：高峰期不拉取新任务，消息留在 stream 中不 claim。
+      // 不 sleep 到闲时起点是为了让 stop() 能及时退出（sleep 是 unref 的短轮询）。
+      if (!isOffPeak(this.offPeakPolicy)) {
+        this.metrics.offPeakSkippedPolls++;
+        await this.sleep(this.config.pollIntervalMs);
+        continue;
+      }
       let capacityReserved = false;
       try {
         capacityReserved = await this.reserveParkedCapacity();
@@ -948,6 +970,15 @@ export class PipelineWorker {
     const entry = queue?.[0];
     if (!queue || !entry || this.destroyed) return;
 
+    // 闲时闸门：parked 任务已持有 PEL claim（有独立心跳维持），高峰期不重试，
+    // 把 nextRetryAt 推到闲时起点，由 scheduleParkedRetries 在闲时重新唤醒。
+    if (!isOffPeak(this.offPeakPolicy)) {
+      this.metrics.offPeakSkippedRecoveries++;
+      entry.nextRetryAt = Math.max(entry.nextRetryAt, Date.now() + msUntilOffPeak(this.offPeakPolicy));
+      this.scheduleParkedRetries();
+      return;
+    }
+
     if (entry.ownershipLost || !(await this.refreshTaskClaim(entry.task))) {
       this.removeParkedHead(scope, entry);
       if (!entry.ownershipLost) this.noteOwnershipLost(entry.task, "before parked retry");
@@ -1419,6 +1450,11 @@ export class PipelineWorker {
 
   private async runPendingRecovery(): Promise<void> {
     if (this.destroyed || this.recoveryRunning || !this.backend.claimStaleTasks) return;
+    // 闲时闸门：高峰期不回收 stale PEL 消息，它们保持 pending，闲时再处理。
+    if (!isOffPeak(this.offPeakPolicy)) {
+      this.metrics.offPeakSkippedRecoveries++;
+      return;
+    }
     this.recoveryRunning = true;
     let reserved = 0;
     try {

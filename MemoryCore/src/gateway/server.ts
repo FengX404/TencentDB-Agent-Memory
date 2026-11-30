@@ -15,6 +15,32 @@
  */
 
 import http from "node:http";
+import { existsSync as envFileExists, readFileSync as readEnvFile } from "node:fs";
+
+// ── 2026-11-28: launchd 启动不继承 shell 环境（launchctl setenv 在本机亦受限），
+//    导致 TDAI_LLM_API_KEY 恒为空 → memory.llm 不被注入 → skill extractor 降级 noop。
+//    此处于模块求值时加载项目根 .env（已被 .gitignore 忽略），仅填充尚未存在的变量，
+//    不覆盖外部显式注入。凭据单一来源 = MemoryCore/.env。
+{
+  const envPath = new URL("../../.env", import.meta.url);
+  if (envFileExists(envPath)) {
+    for (const line of readEnvFile(envPath, "utf8").split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);
+      if (!m) continue;
+      const k = m[1]!;
+      if (process.env[k] !== undefined) continue;
+      let v = m[2]!.trim();
+      if (
+        (v.startsWith('"') && v.endsWith('"')) ||
+        (v.startsWith("'") && v.endsWith("'"))
+      ) {
+        v = v.slice(1, -1);
+      }
+      process.env[k] = v;
+    }
+  }
+}
+
 import { join } from "node:path";
 import { URL } from "node:url";
 import { randomUUID, timingSafeEqual } from "node:crypto";
@@ -2041,6 +2067,7 @@ export class TdaiGateway {
 
     this.timerScanner = new TimerScanner(this.stateBackend, {
       scanIntervalMs: this.config.scanner.intervalMs,
+      offPeakPolicy: this.config.offPeakPolicy,
     }, this.logger);
     await this.timerScanner.start();
     this.logger.info(`Timer Scanner started (defaultInstances=${defaultInstances.join(",")}, sharded=true, leaderless=true)`);
@@ -2059,6 +2086,7 @@ export class TdaiGateway {
       parkedClaimHeartbeatMs: this.config.worker.parkedClaimHeartbeatMs,
       lockRetryConcurrency: this.config.worker.lockRetryConcurrency,
       maxParkedTasks: this.config.worker.maxParkedTasks,
+      offPeakPolicy: this.config.offPeakPolicy,
       // L1 完成后推进 L2 timer（快路径：L1完成 → delay秒后触发L2）
       onL1Complete: statefulManager.advanceL2TimerAfterL1.bind(statefulManager),
       // L2 完成后设置 maxInterval 兜底 timer

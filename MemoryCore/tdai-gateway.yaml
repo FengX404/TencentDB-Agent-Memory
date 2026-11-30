@@ -35,9 +35,10 @@ data:
 # provider 默认 "openai" 即直连；若要走 context_proxy（统一鉴权/账务/观测），
 # 见 tdai-gateway.proxy.yaml 或 docs/llm-via-proxy.md
 llm:
-  baseUrl: "https://api.lkeap.cloud.tencent.com/v1"
+  # 2026-11-28: 对齐实际使用的 DeepSeek 官方端点（凭据见 .env，env 优先级高于此处）
+  baseUrl: "https://api.deepseek.com/v1"
   apiKey: "${TDAI_LLM_API_KEY}"
-  model: "deepseek-v3.2"
+  model: "deepseek-flash"
   maxTokens: 32000
   timeoutMs: 300000
 
@@ -105,11 +106,42 @@ memory:
     enabled: true
     language: "zh"
 
+# ── 闲时执行闸门（后台整理任务） ──
+# 把 L1/L2/L3 记忆抽取、offload 整理、timer 触发任务推迟到 LLM 供应商闲时执行。
+# 高峰时段：TimerScanner 不 claim timer、PipelineWorker 不拉取/回收/重试任务，
+# 任务留在 ZSET / Stream / PEL 中不丢，闲时恢复后立即消费。
+# 默认开启；不需要时用 enabled: false 或环境变量 TDAI_OFFPEAK_ENABLED=off 关闭。
+# 注意：请求链路上的 L3 上下文压缩 / offload L1 摘要是 inline 的，不受此闸门影响。
+offPeakPolicy:
+  enabled: true
+  timezone: "Asia/Shanghai"
+  peakWindows:
+    weekdays: [mon, tue, wed, thu, fri]   # DeepSeek 峰谷定价：工作日高峰
+    timeRanges:
+      - { start: "09:00", end: "12:00" }
+      - { start: "14:00", end: "18:00" }
+    # 其余时段（含周末 12:00-14:00、18:00-次日 09:00）视为闲时，半价执行。
+
 # ── Skill 模块 ──
 # Skill 是额外能力，数据存储在 {baseDir}/skills/ 下，不影响 Memory 引擎。
 # 设 enabled: false 或删除此段即可完全关闭 skill，Memory 功能不受任何影响。
 skill:
+  # 2026-11-28: 保持开启。worker-pool 已加「永久错误熔断」——连续 5 次 resolver
+  # 永久错误（extractor 缺失 / LLM 未配置）即停掉整个 pool，不会再无限重试刷屏。
+  # 配通 llm.baseUrl + apiKey 后 skill 抽取即可正常工作。
+  # 若确定不使用 skill，可改为 false 以跳过启动期探测。
   enabled: true
+
+  # 2026-11-28: 默认 60 条 loop 对本地单用户是严重过配。60 个 worker 抢同一个
+  # agent 的 extract-lock，抢不到的每 200ms 重试一次并打一条 suppressed_skip，
+  # 实测 22 秒写出 21MB 日志。降到 4 条，锁竞争从 59:1 降到 3:1。
+  # 可用 TDAI_SKILL_WORKER_CONCURRENCY 覆盖（env 优先级最高）。
+  worker:
+    # 2026-11-28: 本机活跃 agent 3 个（已注册 5 个，分属 2 个 team），
+    # 一次抽取耗时 28~96 秒。concurrency 高于活跃 agent 数时，
+    # 多出的 loop 只能反复撞已持有的锁（实测 4 并发下 287 次白跑 / 16 次成功）。
+    # 4 = 活跃 agent 数 + 1 余量。
+    concurrency: 4
 
   # 【复用】storeBackend 不填则继承 memory.storeBackend（此处即 sqlite）；
   #        tcvdb 需 TCVDB 凭证（memory.tcvdb），缺失时自动降级 sqlite。
