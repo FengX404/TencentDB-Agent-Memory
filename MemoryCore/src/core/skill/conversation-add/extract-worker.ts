@@ -125,6 +125,14 @@ export class SkillConversationExtractWorker {
    * 后重新计数没关系——采样目的只是限日志频次，不是审计。
    */
   private readonly transientFailStreak = new Map<string, number>();
+  /**
+   * 连续抢锁失败次数。用于指数退避：2s → 4s → 8s → 16s → 30s 封顶。
+   * 2026-11-28: 实测一次 LLM 抽取耗时 28~96 秒，固定 2s 退避会让多出来的
+   * loop 在单个抽取周期内撞墙 15~48 次（实测 287 次白跑 / 16 次成功）。
+   */
+  private lockContendedStreak = 0;
+  /** 抢锁失败累计次数，用于日志采样（每 10 次打 1 条）。 */
+  private lockContendedLogged = 0;
 
   constructor(opts: SkillConversationExtractWorkerOptions) {
     this.opts = opts;
@@ -265,14 +273,26 @@ export class SkillConversationExtractWorker {
         this.logger.info(`[skill-conv-worker] extract-lock contended agent=${agentKey}, sleep (peek keeps agent in queue)`);
       }
       const jitter = Math.floor(Math.random() * (this.opts.lockContentionSleepJitterMs ?? 500));
-      await sleep((this.opts.lockContentionSleepMs ?? 2000) + jitter);
-      obsLogger.info("skill.worker.consume_done", {
-        worker_id: workerId, agent_key: agentKey, instance_id: instanceId,
-        outcome: "lock_contended", dur_ms: Date.now() - t0Consume,
-      });
+      // 2026-11-28: 指数退避。worker 数 > 活跃 agent 数时，多出的 loop 只能反复
+      // 撞同一批锁；退避时长应近似一次抽取的实际耗时，否则纯属空转。
+      const baseSleep = this.opts.lockContentionSleepMs ?? 2000;
+      const backoff = Math.min(baseSleep * 2 ** Math.min(this.lockContendedStreak, 4), 30_000);
+      this.lockContendedStreak += 1;
+      await sleep(backoff + jitter);
+      // 抢锁失败是常态控制流（并发 loop 抢同一 agent），不是异常。每 10 次采样一条。
+      this.lockContendedLogged += 1;
+      if (this.lockContendedLogged % 10 === 1) {
+        obsLogger.info("skill.worker.consume_done", {
+          worker_id: workerId, agent_key: agentKey, instance_id: instanceId,
+          outcome: "lock_contended", dur_ms: Date.now() - t0Consume,
+          backoff_ms: backoff, cumulative: this.lockContendedLogged,
+        });
+      }
       return { agent, processedTaskIds: [], lockContended: true };
     }
     this.logger.info(`[skill-conv-worker] acquired extract-lock agent=${agentKey}`);
+    // 2026-11-28: 抢到锁说明排队结束，退避阶梯归零，下次竞争重新从 2s 起。
+    this.lockContendedStreak = 0;
 
     // ②.5 启动续约定时器 —— 保证 LLM 长跑时锁不掉
     const renewInterval = this.opts.extractLockRenewIntervalMs ?? Math.floor(extractLockTtl / 4);

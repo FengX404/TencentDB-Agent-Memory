@@ -94,6 +94,23 @@ export class SkillWorkerPool {
   private loopPromises: Promise<void>[] = [];
   private selfHealTimer: ReturnType<typeof setInterval> | undefined;
 
+  /**
+   * 2026-11-28 永久性 resolver 错误熔断。
+   *
+   * resolveExtractor 抛的 `SkillExtractor unavailable` / `LLM_UNAVAILABLE` 属于
+   * 配置类**永久错误**，重试不可能成功。原实现把它当瞬时错误处理：catch 里只
+   * suppressAgent(200ms) 后 continue，而 peek 语义下 agent 仍卡在队头，于是全部
+   * loop 每 ~20ms 一轮重新拿到它、再次抛错、再次打印 suppressed_skip —— 形成
+   * 无限无效重试（实测 3 个月写出 156GB 日志）。
+   *
+   * 这里按 circuit breaker 处理：连续失败达阈值即停掉整个 pool，agent 留在队列，
+   * 修复 llm 配置后重启即可继续处理，不丢数据。
+   */
+  private permanentResolverFailures = 0;
+  private permanentBreakerOpen = false;
+  /** 连续永久性 resolver 错误达到该次数即熔断。 */
+  private static readonly PERMANENT_FAILURE_THRESHOLD = 5;
+
   constructor(opts: SkillWorkerPoolOptions) {
     if (!Number.isInteger(opts.concurrency) || opts.concurrency < 1) {
       throw new Error(`[skill-worker-pool] concurrency must be positive integer, got ${opts.concurrency}`);
@@ -107,6 +124,8 @@ export class SkillWorkerPool {
     if (this.started) return;
     this.started = true;
     this.closed = false;
+    this.permanentResolverFailures = 0;
+    this.permanentBreakerOpen = false;
     const n = this.opts.concurrency;
     this.logger.info(
       `[skill-worker-pool] start pool_id=${this.poolId} concurrency=${n} ` +
@@ -257,6 +276,8 @@ export class SkillWorkerPool {
     // 别的 loop 有独立抑制状态, 天然错峰。
     const suppress = new Map<string, number>();
     const now = () => this.opts.now?.() ?? Date.now();
+    /** 2026-11-28: 抑制跳过是高频控制流（并发 loop 抢同一 agent），日志需采样。 */
+    let suppressedSkipCount = 0;
     const isSuppressed = (a: AgentTuple): boolean => {
       const key = `${a.instance_id}|${a.space_id}|${a.user_id}|${a.team_id}|${a.agent_id}`;
       const until = suppress.get(key);
@@ -264,9 +285,17 @@ export class SkillWorkerPool {
       if (until <= now()) { suppress.delete(key); return false; }
       return true;
     };
-    const suppressAgent = (a: AgentTuple): void => {
+    /** 2026-11-28: 该 agent 剩余抑制时长(ms)，0 表示未抑制或已过期。 */
+    const suppressRemaining = (a: AgentTuple): number => {
       const key = `${a.instance_id}|${a.space_id}|${a.user_id}|${a.team_id}|${a.agent_id}`;
-      suppress.set(key, now() + suppressTtl);
+      const until = suppress.get(key);
+      if (until === undefined) return 0;
+      const remain = until - now();
+      return remain > 0 ? remain : 0;
+    };
+    const suppressAgent = (a: AgentTuple, ttlMs?: number): void => {
+      const key = `${a.instance_id}|${a.space_id}|${a.user_id}|${a.team_id}|${a.agent_id}`;
+      suppress.set(key, now() + (ttlMs ?? suppressTtl));
       // 惰性清理: 每 100 条清一次过期
       if (suppress.size > 100) {
         const t = now();
@@ -292,13 +321,22 @@ export class SkillWorkerPool {
       // 短抑制: 本 loop 刚失败过这个 agent, 短时间内跳过。别的 loop 抑制状态独立,
       // 会拿到别的 agent, 天然让位。
       if (isSuppressed(agent)) {
-        obsLogger.info("skill.worker.suppressed_skip", {
-          worker_id: workerId,
-          instance_id: agent.instance_id,
-          agent_id: agent.agent_id,
-        });
-        // 短睡防止本 loop 空转紧跟着又 peek 到自己刚抑制的 agent
-        await sleep(Math.min(20, suppressTtl));
+        // 2026-11-28: 抑制跳过是正常控制流（并发 loop 抢同一 agent 的锁），
+        // 不是异常。原来每条打 INFO，实测 22 秒写出 21MB。改为每 500 次采样一条。
+        suppressedSkipCount += 1;
+        if (suppressedSkipCount % 500 === 1) {
+          obsLogger.info("skill.worker.suppressed_skip", {
+            worker_id: workerId,
+            instance_id: agent.instance_id,
+            agent_id: agent.agent_id,
+            cumulative: suppressedSkipCount,
+          });
+        }
+        // 2026-11-28: 睡到抑制真正过期，而不是每 20ms 醒一次。
+        // 原实现下 2000ms 抑制期内本 loop 要空转 100 次（每次一次 peek + 一次
+        // Map 查找），60 条 loop 叠加就是每秒数千次无意义的队列操作。
+        const remain = suppressRemaining(agent);
+        await sleep(remain > 0 ? Math.min(remain + 5, 60_000) : 20);
         continue;
       }
 
@@ -335,13 +373,52 @@ export class SkillWorkerPool {
         const result = await this.consumeAgent(agent, workerId);
         // consumeAgent 只抛未处理错误, lock contention 是 result.lockContended=true。
         // 抢锁失败也进抑制, 让别的 loop 拿别的 agent。
-        if (result?.lockContended) suppressAgent(agent);
+        // 2026-11-28: 抢锁失败说明别的 loop 正在处理同一 agent，退避时长应接近
+        // 实际处理耗时而非 200ms，否则并发 loop 会高频空转并刷屏。
+        if (result?.lockContended) suppressAgent(agent, 2_000);
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+
+        // 2026-11-28: 永久性 resolver 错误（extractor/LLM 未配置）不可重试。
+        // 原实现走下面 suppress 逻辑 → agent 卡队头 → 全部 loop 20ms 一轮无限重试。
+        if (isPermanentResolverError(msg)) {
+          this.permanentResolverFailures += 1;
+
+          // 限流：最多打 THRESHOLD 条，避免 N 个 loop 同时刷屏。
+          if (
+            !this.permanentBreakerOpen &&
+            this.permanentResolverFailures <= SkillWorkerPool.PERMANENT_FAILURE_THRESHOLD
+          ) {
+            this.logger.error(
+              `【P2】[skill-worker-pool] ${workerId} permanent resolver error ` +
+                `(${this.permanentResolverFailures}/${SkillWorkerPool.PERMANENT_FAILURE_THRESHOLD}): ${msg}`,
+            );
+          }
+
+          if (this.permanentResolverFailures >= SkillWorkerPool.PERMANENT_FAILURE_THRESHOLD) {
+            if (!this.permanentBreakerOpen) {
+              this.permanentBreakerOpen = true;
+              this.logger.error(
+                `【P2】[skill-worker-pool] 熔断开启：连续 ${this.permanentResolverFailures} 次永久性 ` +
+                  `resolver 错误，停止全部 ${this.opts.concurrency} 条 loop，阻断无限无效重试。` +
+                  `agent 仍保留在队列；修复 llm（baseUrl + apiKey）后重启即可恢复。` +
+                  `若暂不需要 skill，设 skill.enabled=false 可避免启动期探测。`,
+              );
+            }
+            this.closed = true;
+            break;
+          }
+
+          // 未达阈值：长退避而非 20ms 短睡，进一步压低重试频率。
+          await sleep(1_000);
+          continue;
+        }
+
         this.logger.error(
-          `【P2】[skill-worker-pool] ${workerId} consumeAgent error: ${(err as Error).message}`,
+          `【P2】[skill-worker-pool] ${workerId} consumeAgent error: ${msg}`,
         );
-        // consumeAgent 抛出 (通常是 resolver 抛错) → 抑制该 agent 一段时间,
-        // 让本 loop 拿别的 agent。抑制过期后如果问题没解决还会再试。
+        // 瞬时错误（锁竞争 / 网络抖动 / 限流等）→ 抑制该 agent 一段时间,
+        // 让本 loop 拿别的 agent，抑制过期后再试。
         suppressAgent(agent);
       }
     }
@@ -396,4 +473,19 @@ export class SkillWorkerPool {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * 识别 resolver 抛出的永久性（不可重试）错误。
+ *
+ * 这类错误来自配置缺失：extractor 未构造、LLM baseUrl/apiKey 未配置。重试永远不会
+ * 成功，必须交给熔断处理，而不是当瞬时错误 suppress 后无限重试。
+ * 与之相对，锁竞争、网络超时、HTTP 429 等属于瞬时错误，仍走 suppress 重试。
+ */
+function isPermanentResolverError(msg: string): boolean {
+  return (
+    msg.includes("SkillExtractor unavailable") ||
+    msg.includes("LLM_UNAVAILABLE") ||
+    msg.includes("LLM baseUrl not configured")
+  );
 }
